@@ -1,78 +1,199 @@
-// The screenshot scenes behind ?shot=start|play|end. Each one starts a fresh world from the seed
-// and plays the real rules forward: the digger walks, digs a shaft down toward the nearest gems and
-// builds a few blocks (the sand falls, as the twist says), so the same seed always gives the same frame.
-import { GEM, LAVA, STEP } from './config.js';
-import { MODE_PLAY, MODE_TITLE } from './game.js';
+// ?shot=start|play|flip|shop|end stages a scene for a real screenshot and freezes the
+// simulation, so every capture is the same frame of the same seed. Nothing here fakes a
+// render: it only positions the player, edits a few blocks and sets the HUD's numbers.
+import { BLOCK } from './config.js';
 
-/** Hold the controls for `seconds` of play. */
-function play(game, seconds, controls) {
-  for (let t = 0; t < seconds; t += STEP) game.step(STEP, { move: 0, jump: false, slot: -1, dig: false, place: false, mouse: { x: 0, y: 0 }, ...controls });
+function aimAt(game, x, y, z) {
+  const eye = game.player.eye();
+  const dx = x - eye[0];
+  const dy = y - eye[1];
+  const dz = z - eye[2];
+  game.player.yaw = Math.atan2(dx, -dz);
+  game.player.pitch = Math.atan2(dy, Math.hypot(dx, dz));
 }
 
-/** Dig straight down under the digger (both columns its body stands on) `depth` tiles, a tile at a time, falling as it goes. */
-function digDown(game, depth) {
-  for (let i = 0; i < depth; i += 1) {
-    const b = game.player.body;
-    const y = Math.floor(b.y + 1.75);
-    game.digAt(Math.floor(b.x), y);
-    game.digAt(Math.floor(b.x + 0.74), y);
-    play(game, 0.3, {});
+export function setupShot(game, name) {
+  if (name === 'start') {
+    game.mode = 'title';
+    game.frozen = false;
+    return;
   }
+  if (name === 'play') stagePlay(game);
+  else if (name === 'flip') stageFlip(game);
+  else if (name === 'shop') stageShop(game);
+  else if (name === 'end') stageEnd(game);
+  const params = new URLSearchParams(location.search);
+  if (params.has('yaw')) game.player.yaw = Number(params.get('yaw'));
+  if (params.has('pitch')) game.player.pitch = Number(params.get('pitch'));
 }
 
-/** Dig the cells beside the digger, `steps` columns toward `side` (-1 or 1), walking into the gap. */
-function tunnel(game, side, steps) {
-  for (let i = 0; i < steps; i += 1) {
-    const b = game.player.body;
-    const x = Math.floor(b.x + 0.35) + side;
-    const y = Math.floor(b.y + 1.2);
-    game.digAt(x, y);
-    game.digAt(x, y - 1);
-    play(game, 0.1, { move: side });
+function stagePlay(game) {
+  game.beginRun();
+  const world = game.world;
+  const spawn = world.spawn;
+  const x = Math.floor(spawn.x);
+  const z = Math.floor(spawn.z) + 3;
+  const top = world.groundHeightAt(x, z);
+  const pitX = x + 1;
+  const pitZ = z - 8;
+  const pitTop = top;
+
+  // Level a plateau so the shot frames the pit and the build, never an open sky gap.
+  for (let dx = -7; dx <= 8; dx++) {
+    for (let dz = -12; dz <= 7; dz++) {
+      const bx = x + dx;
+      const bz = z + dz;
+      for (let y = top + 1; y <= top + 9; y++) world.set(bx, y, bz, BLOCK.AIR);
+      for (let y = top - 7; y <= top; y++) {
+        world.set(bx, y, bz, y === top ? BLOCK.TURF : y > top - 3 ? BLOCK.LOAM : BLOCK.CORAL);
+      }
+    }
   }
+  // A 3x3 shaft down to the amber bed, viewed from the bottom: a mining close-up.
+  for (let dx = -2; dx <= 2; dx++) {
+    for (let dz = -2; dz <= 2; dz++) {
+      for (let dy = 1; dy <= 5; dy++) world.set(pitX + dx, pitTop - dy, pitZ + dz, BLOCK.AIR);
+    }
+  }
+  for (let dx = -2; dx <= 2; dx++) {
+    world.set(pitX + dx, pitTop - 4, pitZ - 3, dx === 0 ? BLOCK.EMBER : BLOCK.FLIP);
+    world.set(pitX + dx, pitTop - 5, pitZ - 3, dx % 2 === 0 ? BLOCK.FLIP : BLOCK.LOAM);
+    world.set(pitX + dx, pitTop - 6, pitZ - 3, BLOCK.CORAL);
+    world.set(pitX + dx, pitTop - 3, pitZ - 3, BLOCK.LOAM);
+  }
+  world.set(pitX - 3, pitTop - 4, pitZ - 1, BLOCK.FLIP);
+  world.set(pitX - 3, pitTop - 3, pitZ - 1, BLOCK.FLIP);
+  world.set(pitX + 2, pitTop - 2, pitZ - 1, BLOCK.LAMP);
+  world.set(pitX - 2, pitTop - 4, pitZ + 1, BLOCK.LACE);
+
+  game.player.pos.x = pitX + 0.5;
+  game.player.pos.y = pitTop - 5;
+  game.player.pos.z = pitZ + 2.2;
+  game.player.yaw = 0;
+  game.player.pitch = -0.08;
+  game.player.roll = 0;
+  game.player.gravityUp = false;
+  game.player.onGround = true;
+  game.player.health = 84;
+  game.player.broken = 19;
+  game.player.placed = 11;
+
+  game.shards.taken = 2;
+  world.shards[0].taken = true;
+  world.shards[1].taken = true;
+  world.shards[2] = { x: pitX + 0.5, y: pitTop - 1.2, z: pitZ - 1.4, taken: false, sky: false };
+  game.embers = 7;
+  game.inventory[BLOCK.LOAM] = 21;
+  game.inventory[BLOCK.CORAL] = 9;
+  game.inventory[BLOCK.LACE] = 6;
+  game.selected = 0;
+  game.gloom.time = 0.34;
+  game.gloom.front = 120;
+  game.hud.banner = null;
+  game.hint = '';
+  game.target = { x: pitX, y: pitTop - 4, z: pitZ - 3 };
+  game.mineProgress = 0.55;
+  aimAt(game, pitX + 0.5, pitTop - 4 + 0.5, pitZ - 3 + 0.5);
+  game.frozen = true;
 }
 
-/**
- * Set `game` to the named scene (start, play or end; any other name is start), returning the best time
- * the screen shows.
- */
-export function stageShot(name, game) {
-  game.reset();
-  if (name !== 'play' && name !== 'end') {
-    game.run.mode = MODE_TITLE;
-    return 0;
+function stageFlip(game) {
+  game.beginRun();
+  const world = game.world;
+  let x = Math.floor(world.spawn.x);
+  let z = Math.floor(world.spawn.z) - 5;
+
+  // Prefer a small hanging stone near spawn: open air all around it, so the flipped view reads.
+  let stone = null;
+  let best = 1e9;
+  for (const s of world.stones) {
+    const d = Math.hypot(s.cx - x, s.cz - z) + Math.abs(s.bottom - 56) * 0.4;
+    if (d < best) {
+      best = d;
+      stone = s;
+    }
   }
-  game.run.mode = MODE_PLAY;
-  play(game, 0.5, {});
-  // Walk to the column above the shallowest gem and dig down to its row, then tunnel to it.
-  const b = game.player.body;
-  const gems = game.world.state.gems.slice().sort((p, q) => p[1] - q[1] || Math.abs(p[0] - b.x) - Math.abs(q[0] - b.x));
-  const [gx, gy] = gems[0];
-  const side = gx > b.x ? 1 : -1;
-  for (let i = 0; i < 400 && Math.floor(game.player.body.x + 0.35) !== gx - side * 3; i += 1) play(game, 0.05, { move: side, jump: true });
-  play(game, 0.6, {});
-  digDown(game, Math.max(0, gy - Math.floor(game.player.body.y + 1.7) + 1));
-  tunnel(game, side, 4);
-  if (game.world.get(gx, gy) === GEM) game.digAt(gx, gy);
-  // Build a short stair back up: dirt, then sand on it, which holds; sand placed over the gap would drop.
-  game.run.slot = 0;
-  const px = Math.floor(game.player.body.x + 0.35) - side;
-  const py = Math.floor(game.player.body.y);
-  game.placeAt(px, py);
-  game.run.slot = 1;
-  game.placeAt(px, py - 1);
-  play(game, 1.2, {});
-  game.run.time += 71;
-  game.run.message = `Gem ${game.run.gems} of 6`;
-  if (name === 'end') {
-    // Head for the nearest lava pool and dig down into it, as a greedy digger does: the run ends in the lava.
-    let lavaX = -1;
-    for (let x = 0; x < game.world.width; x += 1) if (game.world.get(x, game.world.height - 3) === LAVA && (lavaX < 0 || Math.abs(x - game.player.body.x) < Math.abs(lavaX - game.player.body.x))) lavaX = x;
-    const way = lavaX > game.player.body.x ? 1 : -1;
-    for (let i = 0; i < 60 && (lavaX + 0.5 - (game.player.body.x + 0.375)) * way > 0.5; i += 1) tunnel(game, way, 1);
-    for (let i = 0; i < 60 && game.run.mode === MODE_PLAY; i += 1) digDown(game, 1);
-    game.run.time += 40;
+  if (stone) {
+    x = stone.cx;
+    z = stone.cz;
   }
-  return 0;
+  let underside = -1;
+  if (stone) {
+    underside = stone.bottom;
+  } else {
+    for (let y = 100; y > 40; y--) {
+      if (world.isSolid(x, y, z) && !world.isSolid(x, y - 1, z)) {
+        underside = y;
+        break;
+      }
+    }
+    if (underside < 0) underside = 62;
+  }
+
+  game.player.pos.x = x + 0.5;
+  game.player.pos.z = z + 0.5;
+  game.player.pos.y = underside - 1.73;
+  game.player.vel.x = game.player.vel.y = game.player.vel.z = 0;
+  game.player.gravityUp = true;
+  game.player.roll = Math.PI;
+  game.player.onGround = true;
+  game.player.health = 64;
+  game.player.broken = 34;
+  game.player.placed = 9;
+  game.player.yaw = Math.atan2(world.spawn.x - x, -(world.spawn.z - z));
+  game.player.pitch = -0.35;
+
+  // A little upside-down build and its lanterns, so the shot shows work done on the ceiling.
+  const fx = Math.sin(game.player.yaw);
+  const fz = -Math.cos(game.player.yaw);
+  for (let i = 4; i <= 9; i++) {
+    world.set(Math.floor(x + fx * i), underside - 1, Math.floor(z + fz * i), i % 3 === 0 ? BLOCK.LACE : BLOCK.LOAM);
+  }
+  world.set(Math.floor(x + fx * 5) + 1, underside - 1, Math.floor(z + fz * 5), BLOCK.LAMP);
+  world.set(Math.floor(x + fx * 8) - 1, underside - 1, Math.floor(z + fz * 8), BLOCK.LAMP);
+  world.shards[5] = { x: x + fx * 9 + 0.5, y: underside - 4.4, z: z + fz * 9 + 0.5, taken: false, sky: true };
+  game.shards.taken = 3;
+  world.shards[0].taken = true;
+  world.shards[1].taken = true;
+  world.shards[2].taken = true;
+  game.embers = 9;
+  game.inventory[BLOCK.LAMP] = 3;
+  game.selected = 3;
+  game.gloom.time = 0.38;
+  game.gloom.front = 120;
+  game.hud.banner = { text: 'THE SKY IS THE FLOOR', kind: 'good', time: 3.4, total: 4 };
+  game.hint = 'Break Flipstone to fall back to the hills';
+  game.frozen = true;
 }
 
+function stageShop(game) {
+  game.beginRun();
+  game.mode = 'shop';
+  game.embers = 9;
+  game.shards.taken = 3;
+  game.world.shards[0].taken = true;
+  game.world.shards[1].taken = true;
+  game.world.shards[2].taken = true;
+  game.player.health = 72;
+  game.hud.banner = null;
+  game.frozen = true;
+}
+
+function stageEnd(game) {
+  game.beginRun();
+  game.mode = 'end';
+  game.result = 'lose';
+  game.cause = 'gloom';
+  game.player.health = 0;
+  game.player.broken = 41;
+  game.player.placed = 18;
+  game.shards.taken = 2;
+  game.world.shards[0].taken = true;
+  game.world.shards[1].taken = true;
+  game.gloom.day = 2;
+  game.gloom.time = 0.78;
+  game.gloom.strength = 0.9;
+  game.gloom.front = 30;
+  game.hud.banner = null;
+  game.frozen = true;
+}
