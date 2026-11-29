@@ -1,54 +1,51 @@
-// The six Sky Shards: three buried under the hills, three hanging under the sky plates.
-// They bob where the world generator left them and are collected by walking into them.
-// Their glow is drawn as a projected billboard by the HUD, so no shard mesh is needed.
-import { SHARD_GOAL } from './config.js';
-
+// The six Sky Shards: three buried in the cave chambers, three hanging from the ceilings
+// of the floating isles. They glow, spin and are collected by walking into them.
 export class ShardField {
   constructor(world) {
-    this.world = world;
-    this.taken = 0;
-    this.clock = 0;
+    this.reset(world);
   }
 
-  reset() {
-    this.taken = 0;
-    this.clock = 0;
-    for (const shard of this.world.shards) shard.taken = false;
+  reset(world) {
+    this.items = world.shardSpawns.map((spot, i) => ({
+      x: spot.x,
+      y: spot.y,
+      z: spot.z,
+      cave: !!spot.cave,
+      phase: i * 1.37,
+      collected: false,
+    }));
   }
 
-  get goal() {
-    return SHARD_GOAL;
+  get total() {
+    return this.items.length;
   }
 
-  remaining() {
-    return SHARD_GOAL - this.taken;
+  get collected() {
+    return this.items.filter((s) => s.collected).length;
   }
 
-  update(dt, player, onPickup) {
-    this.clock += dt;
-    for (const shard of this.world.shards) {
-      if (shard.taken) continue;
-      const bob = Math.sin(this.clock * 2.2 + shard.x) * 0.18;
-      const dx = shard.x - player.pos.x;
-      const dy = shard.y + bob - (player.pos.y + 0.9);
-      const dz = shard.z - player.pos.z;
-      if (dx * dx + dy * dy + dz * dz < 1.7 * 1.7) {
-        shard.taken = true;
-        this.taken += 1;
-        onPickup(shard, this.taken);
+  update(player, onCollect) {
+    const eye = player.eye;
+    for (const item of this.items) {
+      if (item.collected) continue;
+      const dx = item.x - eye.x;
+      const dy = item.y - eye.y;
+      const dz = item.z - eye.z;
+      if (dx * dx + dy * dy + dz * dz < 2.2 * 2.2) {
+        item.collected = true;
+        if (onCollect) onCollect(item, this.collected);
       }
     }
   }
 
-  /** World-space positions and bobbing heights of shards still out there. */
-  positions() {
-    return this.world.shards
-      .filter((shard) => !shard.taken)
-      .map((shard) => ({
-        x: shard.x,
-        y: shard.y + Math.sin(this.clock * 2.2 + shard.x) * 0.18,
-        z: shard.z,
-        sky: shard.sky,
-      }));
+  /** Shards still in the world, as the renderer wants them. */
+  visible() {
+    return this.items.filter((s) => !s.collected);
+  }
+
+  glowing() {
+    return this.items
+      .filter((s) => !s.collected)
+      .map((s) => ({ x: s.x, y: s.y, z: s.z, size: 1.9, color: [0.35, 0.85, 1.0], alpha: 0.68 }));
   }
 }

@@ -1,91 +1,90 @@
-// Every sound is synthesised here with oscillators, so the game ships no audio files and
-// nothing is borrowed: a low knock for mining, a rising sweep for a gravity flip, a
-// three-note chime for a Shard and a descending groan for the Gloom.
-export class Sound {
+// All sound is synthesized WebAudio bleeps: no audio files and no network.
+export class Bleeps {
   constructor() {
-    this.context = null;
+    this.ctx = null;
     this.master = null;
     this.enabled = true;
   }
 
-  /** Browsers only allow audio after a gesture, so this is called on the first click. */
-  unlock() {
-    if (this.context) {
-      if (this.context.state === 'suspended') this.context.resume();
+  ensure() {
+    if (this.ctx) {
+      if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
       return;
     }
-    const Ctx = window.AudioContext || window.webkitAudioContext;
-    if (!Ctx) return;
-    this.context = new Ctx();
-    this.master = this.context.createGain();
-    this.master.gain.value = 0.22;
-    this.master.connect(this.context.destination);
+    const Ctor = window.AudioContext || window.webkitAudioContext;
+    if (!Ctor) return;
+    try {
+      this.ctx = new Ctor();
+      this.master = this.ctx.createGain();
+      this.master.gain.value = 0.16;
+      this.master.connect(this.ctx.destination);
+    } catch {
+      this.ctx = null;
+    }
   }
 
-  tone({ freq, to = freq, dur = 0.14, type = 'square', gain = 0.5, delay = 0 }) {
-    if (!this.context || !this.enabled) return;
-    const now = this.context.currentTime + delay;
-    const osc = this.context.createOscillator();
-    const envelope = this.context.createGain();
+  tone(freq, duration, type = 'square', volume = 0.5, slide = 0) {
+    if (!this.enabled) return;
+    this.ensure();
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
     osc.type = type;
     osc.frequency.setValueAtTime(freq, now);
-    osc.frequency.exponentialRampToValueAtTime(Math.max(20, to), now + dur);
-    envelope.gain.setValueAtTime(0.0001, now);
-    envelope.gain.exponentialRampToValueAtTime(gain, now + 0.01);
-    envelope.gain.exponentialRampToValueAtTime(0.0001, now + dur);
-    osc.connect(envelope);
-    envelope.connect(this.master);
+    if (slide !== 0) osc.frequency.exponentialRampToValueAtTime(Math.max(30, freq + slide), now + duration);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.exponentialRampToValueAtTime(volume, now + 0.01);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+    osc.connect(gain);
+    gain.connect(this.master);
     osc.start(now);
-    osc.stop(now + dur + 0.02);
+    osc.stop(now + duration + 0.02);
   }
 
   mine() {
-    this.tone({ freq: 150, to: 90, dur: 0.06, type: 'triangle', gain: 0.18 });
+    this.tone(120 + Math.random() * 40, 0.07, 'square', 0.28, -30);
   }
 
   breakBlock() {
-    this.tone({ freq: 190, to: 70, dur: 0.16, type: 'square', gain: 0.3 });
-    this.tone({ freq: 90, to: 50, dur: 0.2, type: 'sawtooth', gain: 0.18, delay: 0.02 });
+    this.tone(210, 0.1, 'triangle', 0.4, -120);
+    this.tone(90, 0.12, 'square', 0.2, -30);
   }
 
   place() {
-    this.tone({ freq: 260, to: 380, dur: 0.09, type: 'triangle', gain: 0.25 });
-  }
-
-  flip() {
-    this.tone({ freq: 90, to: 720, dur: 0.75, type: 'sine', gain: 0.5 });
-    this.tone({ freq: 180, to: 1440, dur: 0.7, type: 'triangle', gain: 0.16, delay: 0.05 });
+    this.tone(150, 0.08, 'triangle', 0.35, 60);
   }
 
   shard() {
-    this.tone({ freq: 660, dur: 0.18, type: 'sine', gain: 0.4 });
-    this.tone({ freq: 880, dur: 0.18, type: 'sine', gain: 0.4, delay: 0.12 });
-    this.tone({ freq: 1320, dur: 0.3, type: 'sine', gain: 0.4, delay: 0.24 });
+    this.tone(660, 0.12, 'sine', 0.5, 220);
+    window.setTimeout(() => this.tone(990, 0.18, 'sine', 0.45, 180), 70);
+    window.setTimeout(() => this.tone(1320, 0.22, 'sine', 0.35, 120), 150);
+  }
+
+  flip() {
+    this.tone(70, 0.5, 'sawtooth', 0.28, 520);
+    this.tone(140, 0.55, 'sine', 0.3, -60);
   }
 
   hurt() {
-    this.tone({ freq: 220, to: 60, dur: 0.3, type: 'sawtooth', gain: 0.4 });
+    this.tone(180, 0.16, 'sawtooth', 0.4, -90);
   }
 
   buy() {
-    this.tone({ freq: 520, to: 600, dur: 0.08, type: 'square', gain: 0.3 });
-    this.tone({ freq: 780, to: 900, dur: 0.12, type: 'square', gain: 0.25, delay: 0.08 });
+    this.tone(520, 0.08, 'square', 0.35, 120);
+    window.setTimeout(() => this.tone(780, 0.12, 'square', 0.3, 80), 60);
   }
 
-  gloom() {
-    this.tone({ freq: 60, to: 40, dur: 1.8, type: 'sawtooth', gain: 0.28 });
-    this.tone({ freq: 92, to: 48, dur: 1.6, type: 'sine', gain: 0.18, delay: 0.1 });
+  fail() {
+    this.tone(220, 0.14, 'square', 0.3, -60);
+    window.setTimeout(() => this.tone(150, 0.2, 'square', 0.28, -40), 90);
   }
 
   win() {
-    this.tone({ freq: 523, dur: 0.22, type: 'sine', gain: 0.4 });
-    this.tone({ freq: 659, dur: 0.22, type: 'sine', gain: 0.4, delay: 0.16 });
-    this.tone({ freq: 784, dur: 0.5, type: 'sine', gain: 0.4, delay: 0.32 });
-    this.tone({ freq: 1046, dur: 0.7, type: 'triangle', gain: 0.2, delay: 0.5 });
+    [440, 554, 659, 880].forEach((f, i) => window.setTimeout(() => this.tone(f, 0.25, 'sine', 0.4, 60), i * 110));
   }
 
-  lose() {
-    this.tone({ freq: 300, to: 80, dur: 0.9, type: 'triangle', gain: 0.45 });
-    this.tone({ freq: 150, to: 50, dur: 1.2, type: 'sawtooth', gain: 0.3, delay: 0.15 });
+  gloom() {
+    this.tone(90, 0.6, 'sine', 0.25, 30);
   }
 }

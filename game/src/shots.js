@@ -1,199 +1,164 @@
-// ?shot=start|play|flip|shop|end stages a scene for a real screenshot and freezes the
-// simulation, so every capture is the same frame of the same seed. Nothing here fakes a
-// render: it only positions the player, edits a few blocks and sets the HUD's numbers.
-import { BLOCK } from './config.js';
+// Deterministic screenshot scenes. Each one sets the camera, the world and the HUD state
+// so `?shot=start|play|flip|end&seed=7` renders the same frame every time.
+import { AIR, DAY_LENGTH } from './config.js';
 
-function aimAt(game, x, y, z) {
-  const eye = game.player.eye();
-  const dx = x - eye[0];
-  const dy = y - eye[1];
-  const dz = z - eye[2];
-  game.player.yaw = Math.atan2(dx, -dz);
-  game.player.pitch = Math.atan2(dy, Math.hypot(dx, dz));
+export const SHOTS = ['start', 'play', 'flip', 'end'];
+
+export function applyShot(game, name) {
+  game.debugShot = name;
+  game.time = 4.25;
+  game.shotUi = {};
+  game.freeCamera = null;
+  game.input.enabled = false;
+  game.hud.setTitle(false);
+  game.hud.setEnd(false);
+  game.hud.setMarket(false, { shards: 0, pick: false, boots: false, lanterns: 0 });
+  game.marketOpen = false;
+  game.state = 'playing';
+  game.player.flipped = false;
+  game.player.health = 10;
+  game.gloom.clock = DAY_LENGTH * 0.3;
+  game.gloom.darkness = 0;
+  game.gloom.night = false;
+  game.gloom.frontZ = -24;
+
+  if (name === 'start') setupStart(game);
+  else if (name === 'play') setupPlay(game);
+  else if (name === 'flip') setupFlip(game);
+  else if (name === 'end') setupEnd(game);
+  else setupPlay(game);
+
+  game.rebuildMesh();
 }
 
-export function setupShot(game, name) {
-  if (name === 'start') {
-    game.mode = 'title';
-    game.frozen = false;
-    return;
-  }
-  if (name === 'play') stagePlay(game);
-  else if (name === 'flip') stageFlip(game);
-  else if (name === 'shop') stageShop(game);
-  else if (name === 'end') stageEnd(game);
-  const params = new URLSearchParams(location.search);
-  if (params.has('yaw')) game.player.yaw = Number(params.get('yaw'));
-  if (params.has('pitch')) game.player.pitch = Number(params.get('pitch'));
+function setupStart(game) {
+  game.state = 'title';
+  game.shotUi = { hudHidden: true };
+  game.hud.setTitle(true);
+  game.player.health = 10;
+  game.player.flipped = false;
+  game.freeCamera = {
+    eye: [34.0, 35.5, 50.0],
+    yaw: 0.06,
+    pitch: -0.12,
+    flipped: false,
+    fov: 77,
+  };
 }
 
-function stagePlay(game) {
-  game.beginRun();
+function setupPlay(game) {
   const world = game.world;
-  const spawn = world.spawn;
-  const x = Math.floor(spawn.x);
-  const z = Math.floor(spawn.z) + 3;
-  const top = world.groundHeightAt(x, z);
-  const pitX = x + 1;
-  const pitZ = z - 8;
-  const pitTop = top;
-
-  // Level a plateau so the shot frames the pit and the build, never an open sky gap.
-  for (let dx = -7; dx <= 8; dx++) {
-    for (let dz = -12; dz <= 7; dz++) {
-      const bx = x + dx;
-      const bz = z + dz;
-      for (let y = top + 1; y <= top + 9; y++) world.set(bx, y, bz, BLOCK.AIR);
-      for (let y = top - 7; y <= top; y++) {
-        world.set(bx, y, bz, y === top ? BLOCK.TURF : y > top - 3 ? BLOCK.LOAM : BLOCK.CORAL);
-      }
+  const vent = world.flipVents[0] || { x: 35, y: 26, z: 31 };
+  // Open a small pit beside the vent so the cut layers and stone are visible.
+  for (let dz = 0; dz <= 2; dz++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      const x = vent.x - 2 + dx;
+      const z = vent.z + 2 + dz;
+      const h = world.surfaceHeight(x, z);
+      world.set(x, h, z, AIR);
+      if (dx === 0) world.set(x, h - 1, z, AIR);
     }
   }
-  // A 3x3 shaft down to the amber bed, viewed from the bottom: a mining close-up.
-  for (let dx = -2; dx <= 2; dx++) {
-    for (let dz = -2; dz <= 2; dz++) {
-      for (let dy = 1; dy <= 5; dy++) world.set(pitX + dx, pitTop - dy, pitZ + dz, BLOCK.AIR);
-    }
-  }
-  for (let dx = -2; dx <= 2; dx++) {
-    world.set(pitX + dx, pitTop - 4, pitZ - 3, dx === 0 ? BLOCK.EMBER : BLOCK.FLIP);
-    world.set(pitX + dx, pitTop - 5, pitZ - 3, dx % 2 === 0 ? BLOCK.FLIP : BLOCK.LOAM);
-    world.set(pitX + dx, pitTop - 6, pitZ - 3, BLOCK.CORAL);
-    world.set(pitX + dx, pitTop - 3, pitZ - 3, BLOCK.LOAM);
-  }
-  world.set(pitX - 3, pitTop - 4, pitZ - 1, BLOCK.FLIP);
-  world.set(pitX - 3, pitTop - 3, pitZ - 1, BLOCK.FLIP);
-  world.set(pitX + 2, pitTop - 2, pitZ - 1, BLOCK.LAMP);
-  world.set(pitX - 2, pitTop - 4, pitZ + 1, BLOCK.LACE);
+  world.set(vent.x - 1, world.surfaceHeight(vent.x - 1, vent.z + 1), vent.z + 1, AIR);
 
-  game.player.pos.x = pitX + 0.5;
-  game.player.pos.y = pitTop - 5;
-  game.player.pos.z = pitZ + 2.2;
-  game.player.yaw = 0;
-  game.player.pitch = -0.08;
-  game.player.roll = 0;
-  game.player.gravityUp = false;
-  game.player.onGround = true;
-  game.player.health = 84;
-  game.player.broken = 19;
-  game.player.placed = 11;
-
-  game.shards.taken = 2;
-  world.shards[0].taken = true;
-  world.shards[1].taken = true;
-  world.shards[2] = { x: pitX + 0.5, y: pitTop - 1.2, z: pitZ - 1.4, taken: false, sky: false };
-  game.embers = 7;
-  game.inventory[BLOCK.LOAM] = 21;
-  game.inventory[BLOCK.CORAL] = 9;
-  game.inventory[BLOCK.LACE] = 6;
-  game.selected = 0;
-  game.gloom.time = 0.34;
-  game.gloom.front = 120;
-  game.hud.banner = null;
-  game.hint = '';
-  game.target = { x: pitX, y: pitTop - 4, z: pitZ - 3 };
-  game.mineProgress = 0.55;
-  aimAt(game, pitX + 0.5, pitTop - 4 + 0.5, pitZ - 3 + 0.5);
-  game.frozen = true;
-}
-
-function stageFlip(game) {
-  game.beginRun();
-  const world = game.world;
-  let x = Math.floor(world.spawn.x);
-  let z = Math.floor(world.spawn.z) - 5;
-
-  // Prefer a small hanging stone near spawn: open air all around it, so the flipped view reads.
-  let stone = null;
-  let best = 1e9;
-  for (const s of world.stones) {
-    const d = Math.hypot(s.cx - x, s.cz - z) + Math.abs(s.bottom - 56) * 0.4;
-    if (d < best) {
-      best = d;
-      stone = s;
-    }
-  }
-  if (stone) {
-    x = stone.cx;
-    z = stone.cz;
-  }
-  let underside = -1;
-  if (stone) {
-    underside = stone.bottom;
-  } else {
-    for (let y = 100; y > 40; y--) {
-      if (world.isSolid(x, y, z) && !world.isSolid(x, y - 1, z)) {
-        underside = y;
-        break;
-      }
-    }
-    if (underside < 0) underside = 62;
-  }
-
-  game.player.pos.x = x + 0.5;
-  game.player.pos.z = z + 0.5;
-  game.player.pos.y = underside - 1.73;
-  game.player.vel.x = game.player.vel.y = game.player.vel.z = 0;
-  game.player.gravityUp = true;
-  game.player.roll = Math.PI;
-  game.player.onGround = true;
-  game.player.health = 64;
-  game.player.broken = 34;
-  game.player.placed = 9;
-  game.player.yaw = Math.atan2(world.spawn.x - x, -(world.spawn.z - z));
-  game.player.pitch = -0.35;
-
-  // A little upside-down build and its lanterns, so the shot shows work done on the ceiling.
-  const fx = Math.sin(game.player.yaw);
-  const fz = -Math.cos(game.player.yaw);
-  for (let i = 4; i <= 9; i++) {
-    world.set(Math.floor(x + fx * i), underside - 1, Math.floor(z + fz * i), i % 3 === 0 ? BLOCK.LACE : BLOCK.LOAM);
-  }
-  world.set(Math.floor(x + fx * 5) + 1, underside - 1, Math.floor(z + fz * 5), BLOCK.LAMP);
-  world.set(Math.floor(x + fx * 8) - 1, underside - 1, Math.floor(z + fz * 8), BLOCK.LAMP);
-  world.shards[5] = { x: x + fx * 9 + 0.5, y: underside - 4.4, z: z + fz * 9 + 0.5, taken: false, sky: true };
-  game.shards.taken = 3;
-  world.shards[0].taken = true;
-  world.shards[1].taken = true;
-  world.shards[2].taken = true;
-  game.embers = 9;
-  game.inventory[BLOCK.LAMP] = 3;
+  const h = world.surfaceHeight(vent.x, vent.z);
+  const eye = { x: vent.x - 3.0, y: h + 3.2, z: vent.z + 6.5 };
+  const dx = vent.x + 0.5 - eye.x;
+  const dy = h + 0.4 - eye.y;
+  const dz = vent.z + 0.5 - eye.z;
+  const flat = Math.hypot(dx, dz);
+  game.freeCamera = {
+    eye: [eye.x, eye.y, eye.z],
+    yaw: Math.atan2(-dx, -dz),
+    pitch: Math.atan2(dy, flat),
+    flipped: false,
+    fov: 76,
+  };
+  game.target = { x: vent.x, y: h, z: vent.z, nx: 0, ny: 1, nz: 0 };
+  game.miningProgress = 0.58;
+  game.player.health = 7;
+  game.player.flipped = false;
+  game.credits = 38;
+  game.mined = 27;
+  game.lanterns = 2;
   game.selected = 3;
-  game.gloom.time = 0.38;
-  game.gloom.front = 120;
-  game.hud.banner = { text: 'THE SKY IS THE FLOOR', kind: 'good', time: 3.4, total: 4 };
-  game.hint = 'Break Flipstone to fall back to the hills';
-  game.frozen = true;
+  game.upgrades = { pick: false, boots: false };
+  // The first three spawns are the isle ceilings; the last three are the caves.
+  game.shards.items[3].collected = true;
+  game.shards.items[4].collected = true;
+  game.shotUi = {
+    hudHidden: false,
+    credits: 38,
+    mining: { progress: 0.58, name: 'flipstone' },
+    shards: 2,
+  };
+  // A tiny stone cairn beside the pit shows building, without blocking the view.
+  world.set(vent.x + 2, world.surfaceHeight(vent.x + 2, vent.z + 2) + 1, vent.z + 2, 3);
+  world.set(vent.x + 2, world.surfaceHeight(vent.x + 2, vent.z + 2) + 2, vent.z + 2, 3);
 }
 
-function stageShop(game) {
-  game.beginRun();
-  game.mode = 'shop';
-  game.embers = 9;
-  game.shards.taken = 3;
-  game.world.shards[0].taken = true;
-  game.world.shards[1].taken = true;
-  game.world.shards[2].taken = true;
-  game.player.health = 72;
-  game.hud.banner = null;
-  game.frozen = true;
+function setupFlip(game) {
+  const world = game.world;
+  const isle = world.isles[0];
+  const bottom = isle ? isle.bottom : 41;
+  const eye = { x: 31.5, y: bottom - 4.6, z: 42.0 };
+  const shard = isle && isle.shard ? isle.shard : { x: 33.5, y: bottom - 1.1, z: 32.5 };
+  const dx = shard.x - eye.x;
+  const dy = shard.y - eye.y;
+  const dz = shard.z - eye.z;
+  game.freeCamera = {
+    eye: [eye.x, eye.y, eye.z],
+    yaw: Math.atan2(-dx, -dz),
+    pitch: Math.atan2(dy, Math.hypot(dx, dz)),
+    flipped: true,
+    fov: 76,
+  };
+  game.player.flipped = true;
+  game.player.health = 9;
+  game.player.boots = false;
+  game.credits = 51;
+  game.mined = 33;
+  game.lanterns = 1;
+  game.selected = 0;
+  game.shards.items[3].collected = true;
+  game.shards.items[4].collected = true;
+  game.shards.items[5].collected = true;
+  game.shotUi = { hudHidden: false, shards: 3, credits: 51, player: game.player };
+  // A small stone ledge placed on the isle's underside, showing you can build while flipped.
+  const y = bottom - 1;
+  for (let i = 0; i < 3; i++) world.set(34 + i, y, 34, 3);
+  game.gloom.clock = DAY_LENGTH * 0.34;
 }
 
-function stageEnd(game) {
-  game.beginRun();
-  game.mode = 'end';
-  game.result = 'lose';
-  game.cause = 'gloom';
+function setupEnd(game) {
+  const world = game.world;
+  game.gloom.clock = DAY_LENGTH * 0.86;
+  game.gloom.night = true;
+  game.gloom.darkness = 0.9;
+  game.gloom.frontZ = 64;
+  world.applyGloom(64, 7.5);
   game.player.health = 0;
-  game.player.broken = 41;
-  game.player.placed = 18;
-  game.shards.taken = 2;
-  game.world.shards[0].taken = true;
-  game.world.shards[1].taken = true;
-  game.gloom.day = 2;
-  game.gloom.time = 0.78;
-  game.gloom.strength = 0.9;
-  game.gloom.front = 30;
-  game.hud.banner = null;
-  game.frozen = true;
+  game.player.flipped = false;
+  game.player.feet.x = 30.5;
+  game.player.feet.y = world.surfaceHeight(30, 40) + 1;
+  game.player.feet.z = 40.5;
+  game.state = 'dead';
+  game.shotUi = { hudHidden: true };
+  game.freeCamera = {
+    eye: [32.5, world.surfaceHeight(32, 46) + 3.1, 46.0],
+    yaw: 0.1,
+    pitch: -0.02,
+    flipped: false,
+    fov: 74,
+  };
+  game.hud.setTitle(false);
+  game.hud.setEnd(true, {
+    kicker: 'RUN OVER',
+    title: 'THE GLOOM TOOK THE ISLE',
+    reason: 'Unlit ground turned to ash around you. Lanterns hold the Gloom back.',
+    shards: 4,
+    total: 6,
+    credits: 63,
+    mined: 48,
+  });
 }

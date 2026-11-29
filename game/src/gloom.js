@@ -1,140 +1,101 @@
-// The second system: a day/night clock and the Gloom, a shadow front that rolls in from
-// the far edge each night. Anything on the surface without a lantern's light is turned to
-// Ash as it passes, and a player caught in it without light is drained. Dawn pulls the
-// front back; the Ash it left behind stays, so the isle remembers every night.
-import { BLOCK, DAY_LENGTH, GLOOM_END, GLOOM_START, WORLD_Z } from './config.js';
+// Day/night cycle and the Gloom. Each night a dark front rolls across the surface from
+// the far edge; exposed grass behind it turns to ash unless a placed lantern holds it back.
+import { DAY_LENGTH, NIGHT_END, NIGHT_START, WORLD_SIZE } from './config.js';
 
-const smoothstep = (a, b, t) => {
-  const x = Math.min(1, Math.max(0, (t - a) / (b - a)));
-  return x * x * (3 - 2 * x);
-};
+function smoothstep(a, b, x) {
+  const t = Math.max(0, Math.min(1, (x - a) / (b - a)));
+  return t * t * (3 - 2 * t);
+}
 
 export class Gloom {
-  constructor(world) {
-    this.world = world;
+  constructor(seed = 7) {
+    this.seed = seed;
     this.reset();
   }
 
   reset() {
-    this.time = 0.28; // morning
-    this.day = 1;
-    this.front = WORLD_Z + 8;
-    this.strength = 0;
+    this.clock = DAY_LENGTH * 0.32;
+    this.darkness = 0;
+    this.frontZ = -24;
     this.ashTimer = 0;
-    this.damageTimer = 0;
-    this.warned = false;
-    this.ashCount = 0;
-    this.elapsed = 0;
+    this.attackTimer = 0;
+    this.night = false;
+    this.announced = false;
   }
 
-  isNight() {
-    return this.time > GLOOM_START && this.time < GLOOM_END;
+  get phase() {
+    return (this.clock % DAY_LENGTH) / DAY_LENGTH;
   }
 
-  /** Seconds until the Gloom front reaches a given z, for the HUD's warning. */
-  secondsUntilReach(z) {
-    if (!this.isNight() || this.front < z) return Infinity;
-    return (this.front - z) / 3.4;
+  get isNight() {
+    return this.night;
   }
 
-  update(dt, player, hooks) {
-    this.elapsed += dt;
-    const previous = this.time;
-    this.time = (this.time + dt / DAY_LENGTH) % 1;
-    if (this.time < previous) this.day += 1;
+  get timeLabel() {
+    const p = this.phase;
+    if (p < 0.06) return 'DAWN';
+    if (p < NIGHT_START - 0.08) return 'DAY';
+    if (p < NIGHT_START) return 'DUSK';
+    if (p < NIGHT_END) return 'NIGHT';
+    return 'DAWN';
+  }
 
-    const dusk = smoothstep(GLOOM_START - 0.05, GLOOM_START + 0.03, this.time);
-    const dawn = 1 - smoothstep(GLOOM_END - 0.02, GLOOM_END + 0.04, this.time);
-    const target = Math.min(dusk, dawn);
-    this.strength += (target - this.strength) * Math.min(1, dt * 1.6);
+  /** Push the clock forward and, at night, the ash front with it. Returns true if the mesh changed. */
+  update(dt, world, callbacks = {}) {
+    this.clock += dt;
+    const p = this.phase;
+    const wasNight = this.night;
+    this.night = p >= NIGHT_START && p < NIGHT_END;
 
-    if (this.isNight()) {
-      this.front -= dt * 3.4;
-      if (!this.warned && this.time > GLOOM_START - 0.07) {
-        this.warned = true;
-        hooks.warn('THE GLOOM RISES — light your ground', 'gloom');
+    let target = 0;
+    if (p >= NIGHT_START - 0.05 && p < NIGHT_START) target = smoothstep(NIGHT_START - 0.05, NIGHT_START, p);
+    else if (this.night) target = 1;
+    else if (p >= NIGHT_END && p < NIGHT_END + 0.05) target = 1 - smoothstep(NIGHT_END, NIGHT_END + 0.05, p);
+    this.darkness = target;
+
+    if (this.night) {
+      const nightProgress = (p - NIGHT_START) / (NIGHT_END - NIGHT_START);
+      this.frontZ = -10 + nightProgress * (WORLD_SIZE + 20);
+      this.ashTimer += dt;
+      if (this.ashTimer > 0.4) {
+        this.ashTimer = 0;
+        if (this.frontZ > 0 && world.applyGloom(this.frontZ, 7.5)) {
+          if (callbacks.onAsh) callbacks.onAsh();
+        }
       }
     } else {
-      this.front += dt * 34;
-      if (this.front > WORLD_Z + 20) {
-        this.front = WORLD_Z + 20;
-        this.warned = false;
-      }
-    }
-    this.front = Math.max(-10, Math.min(WORLD_Z + 20, this.front));
-
-    this.ashTimer -= dt;
-    if (this.ashTimer <= 0 && this.front < WORLD_Z + 4) {
-      this.ashTimer = 0.14;
-      this.ashifyAround(player, hooks);
+      this.frontZ = -24;
+      this.ashTimer = 0;
     }
 
-    if (this.inGloom(player.pos.z) && this.strength > 0.45) {
-      const shielded = this.litByLamp(player.pos.x, player.pos.y + 1, player.pos.z, 7.5);
-      if (!shielded) {
-        player.health -= 11 * dt;
-        this.damageTimer += dt;
-        if (this.damageTimer > 0.9) {
-          this.damageTimer = 0;
-          hooks.hurt();
-        }
-      }
+    if (this.night && !wasNight && !this.announced) {
+      this.announced = true;
+      if (callbacks.onNightfall) callbacks.onNightfall();
     }
+    if (!this.night && wasNight) {
+      this.announced = false;
+      if (callbacks.onDawn) callbacks.onDawn();
+    }
+    return this.night;
+  }
 
+  /** Sky and fog colours for the current darkness, pushed toward a sickly violet during Gloom. */
+  palette() {
+    const d = this.darkness;
+    const dayTop = [0.35, 0.62, 0.9];
+    const dayBottom = [0.7, 0.83, 0.93];
+    const nightTop = [0.035, 0.035, 0.09];
+    const nightBottom = [0.1, 0.08, 0.17];
+    const mix = (a, b) => [
+      a[0] + (b[0] - a[0]) * d,
+      a[1] + (b[1] - a[1]) * d,
+      a[2] + (b[2] - a[2]) * d,
+    ];
     return {
-      night: this.strength,
-      front: this.front,
-      strength: this.strength,
-      seconds: this.front,
+      top: mix(dayTop, nightTop),
+      bottom: mix(dayBottom, nightBottom),
+      fog: mix([0.68, 0.8, 0.9], [0.17, 0.11, 0.21]),
+      sun: Math.max(0, 1 - d * 1.4),
     };
-  }
-
-  inGloom(z) {
-    return this.strength > 0.35 && z > this.front;
-  }
-
-  litByLamp(x, y, z, radius) {
-    for (const lamp of this.world.lamps) {
-      const dx = lamp.x - x;
-      const dy = lamp.y - y;
-      const dz = lamp.z - z;
-      if (dx * dx + dy * dy + dz * dz < radius * radius) return true;
-    }
-    return false;
-  }
-
-  /** Turns the top blocks of the passing front to Ash, or crumbles Ash from older nights. */
-  ashifyAround(player, hooks) {
-    const world = this.world;
-    const px = Math.floor(player.pos.x);
-    const zStart = Math.max(0, Math.floor(this.front) - 1);
-    const zEnd = Math.min(WORLD_Z - 1, Math.floor(this.front) + 3);
-    const secondNight = this.day > 1;
-    for (let x = Math.max(0, px - 22); x <= Math.min(world.sx - 1, px + 22); x++) {
-      for (let z = zStart; z <= zEnd; z++) {
-        const top = world.heightAt(x, z);
-        for (let y = top; y > Math.max(0, top - 4); y--) {
-          const id = world.get(x, y, z);
-          if (id === BLOCK.AIR || id === BLOCK.LAMP || id === BLOCK.FLIP) continue;
-          if (this.litByLamp(x + 0.5, y + 0.5, z + 0.5, 7.5)) continue;
-          if (id === BLOCK.ASH) {
-            if (secondNight && (x * 7 + z * 13 + y) % 5 === 0) {
-              world.set(x, y, z, BLOCK.AIR);
-              this.ashCount++;
-            }
-            continue;
-          }
-          world.set(x, y, z, BLOCK.ASH);
-          this.ashCount++;
-        }
-      }
-    }
-    if (this.ashCount > 0 && hooks.ash) hooks.ash(this.ashCount);
-    world.recomputeHeight();
-  }
-
-  /** 0 at noon, 1 at midnight, for the sky and HUD clock. */
-  nightFactor() {
-    return this.strength;
   }
 }

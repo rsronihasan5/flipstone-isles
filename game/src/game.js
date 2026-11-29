@@ -1,504 +1,589 @@
-// The game's wiring: a small state machine (title, play, market, end), the frame loop,
-// mining and placing, the gravity flip, fall and void deaths, the Gloom's damage and the
-// six-shard win. Each subsystem does one job; this file only connects them.
-import { BLOCK, BLOCKS, CHUNK, FOG_FAR, FOG_NEAR, HOTBAR, PLAYER, SHARD_GOAL, SKY, UPGRADES, WORLD_Y } from './config.js';
+// Flipstone Isles: the game loop's conductor. It owns the world, the player, the shard
+// hunt, the Gloom, the market and the render scene, and it turns input into mining,
+// building, gravity flips and purchases.
+import {
+  AIR,
+  DAY_LENGTH,
+  FLIPSTONE,
+  HOTBAR,
+  LANTERN,
+  MARKET,
+  PLAYER_HEIGHT,
+  PLAYER_RADIUS,
+  REACH,
+  blockDef,
+} from './config.js';
 import { World } from './world.js';
-import { Renderer, cameraBasis } from './renderer.js';
-import { buildChunkMesh } from './mesher.js';
-import { Player, raycastVoxel } from './player.js';
-import { Input } from './input.js';
-import { Hud } from './hud.js';
-import { Gloom } from './gloom.js';
+import { Renderer } from './renderer.js';
+import { Player } from './player.js';
 import { ShardField } from './shards.js';
-import { Sound } from './audio.js';
-import { setupShot } from './shots.js';
+import { Gloom } from './gloom.js';
+import { Bleeps } from './audio.js';
+import { Input } from './input.js';
+import { buildCube, buildCubeEdges, buildWorldMesh } from './mesher.js';
+import { lookAt, perspective } from './mat4.js';
 
-const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const OBJECTIVE_BASE = 'Recover six Sky Shards: three sleep in the caves, three hang from the floating isles. Mine amber Flipstone to flip gravity.';
 
 export class Game {
-  constructor(viewCanvas, hudCanvas, seed = 1337) {
-    this.seed = seed;
-    this.mode = 'title';
-    this.world = new World(seed).generate();
-    this.renderer = new Renderer(viewCanvas);
-    this.hud = new Hud(hudCanvas);
-    this.input = new Input(viewCanvas);
-    this.sound = new Sound();
+  constructor(canvas, hud, seed = 7) {
+    this.canvas = canvas;
+    this.hud = hud;
+    this.seed = seed >>> 0;
+    this.world = new World(this.seed);
+    this.renderer = new Renderer(canvas);
+    this.renderer.setCubeGeometry(buildCube(), 36, buildCubeEdges(), 24);
     this.player = new Player(this.world);
-    this.gloom = new Gloom(this.world);
     this.shards = new ShardField(this.world);
-    this.embers = 0;
+    this.gloom = new Gloom(this.seed);
+    this.audio = new Bleeps();
+    this.input = new Input(canvas);
+
+    this.state = 'title';
+    this.credits = 0;
+    this.mined = 0;
+    this.shardsHeld = 0;
+    this.lanterns = 0;
+    this.upgrades = { pick: false, boots: false };
     this.selected = 0;
-    this.inventory = { [BLOCK.LOAM]: 24, [BLOCK.CORAL]: 16, [BLOCK.LACE]: 10, [BLOCK.LAMP]: 5 };
-    this.upgrades = { pick: false, boots: false, lanterns: false };
-    this.pickMult = 1;
     this.target = null;
-    this.mineProgress = 0;
-    this.placeCooldown = 0;
+    this.miningProgress = 0;
+    this.mineTick = 0;
+    this.meshDirty = true;
     this.time = 0;
-    this.frames = 0;
-    this.last = 0;
-    this.result = null;
-    this.cause = null;
-    this.frozen = false;
-    this.shot = null;
-    this.shardSprites = [];
-    this.camera = { eye: [0, 40, 0], forward: [0, 0, -1], right: [1, 0, 0], up: [0, 1, 0], fov: 1.22 };
-    this.hint = '';
-    this.hintTimer = 0;
-    this.lookSensitivity = 0.0022;
-    this.player.respawn(this.world.spawn);
-    this.player.yaw = 0;
+    this.debugShot = null;
+    this.freeCamera = null;
+    this.shotUi = null;
+    this.marketOpen = false;
+    this.deathCause = 'gloom';
+    this.ashHurtTimer = 0;
+    this.started = false;
+
+    this.rebuildMesh();
+    this.bindMarket();
   }
 
-  start() {
-    const params = new URLSearchParams(location.search);
-    const shot = params.get('shot');
-    const seed = Number(params.get('seed'));
-    if (Number.isFinite(seed) && seed > 0) {
-      this.seed = seed;
-      this.world = new World(seed).generate();
-      this.player = new Player(this.world);
-      this.gloom = new Gloom(this.world);
-      this.shards = new ShardField(this.world);
-      this.player.respawn(this.world.spawn);
-    }
-    this.resize();
-    // Mesh the whole isle once up front: a screenshot or a first look should never show
-    // a half-built world, and normal play then only ever re-meshes what changes.
-    this.processDirty(1e9);
-    window.addEventListener('resize', () => this.resize());
-    this.hint = 'Dig down to the amber Flipstone bed';
-    this.hintTimer = 9;
-    if (shot) {
-      this.shot = shot;
-      setupShot(this, shot);
-    }
-    this.last = performance.now();
-    this.loop = this.loop.bind(this);
-    requestAnimationFrame(this.loop);
+  bindMarket() {
+    this.hud.setMarket(false, { shards: 0, pick: false, boots: false, lanterns: 0 });
   }
 
-  resize() {
-    const width = window.innerWidth;
-    const height = window.innerHeight;
-    this.renderer.resize(width, height);
-    this.hud.resize(width, height, Math.min(window.devicePixelRatio || 1, 2));
+  rebuildMesh() {
+    this.renderer.setMesh(buildWorldMesh(this.world));
+    this.meshDirty = false;
   }
 
-  beginRun() {
-    this.world = new World(this.seed).generate();
-    this.renderer.clear();
-    this.player = new Player(this.world);
-    this.player.respawn(this.world.spawn);
-    this.gloom = new Gloom(this.world);
-    this.shards = new ShardField(this.world);
-    this.embers = 0;
-    this.selected = 0;
-    this.inventory = { [BLOCK.LOAM]: 24, [BLOCK.CORAL]: 16, [BLOCK.LACE]: 10, [BLOCK.LAMP]: 5 };
-    this.upgrades = { pick: false, boots: false, lanterns: false };
-    this.pickMult = 1;
-    this.target = null;
-    this.mineProgress = 0;
-    this.result = null;
-    this.cause = null;
-    this.mode = 'play';
-    this.time = 0;
-    this.hint = 'Dig down to the amber Flipstone bed';
-    this.hintTimer = 10;
-    this.hud.showBanner('DESCEND — six Sky Shards are out there', 'good', 4.5);
-    this.sound.unlock();
-    this.processDirty(1e9);
-  }
-
-  loop(now) {
-    const dt = Math.min(0.05, Math.max(0.001, (now - this.last) / 1000));
-    this.last = now;
-    this.update(dt);
-    this.render();
-    this.frames += 1;
-    if (this.shot && this.frames > 3 && this.world.dirty.size === 0) {
-      window.__shotReady = true;
-    }
-    requestAnimationFrame(this.loop);
-  }
-
-  update(dt) {
-    this.time += dt;
-    this.hud.update(dt);
-    if (this.hintTimer > 0) {
-      this.hintTimer -= dt;
-      if (this.hintTimer <= 0) this.hint = '';
-    }
-
-    if (this.mode === 'title') {
-      if (this.input.consume('Enter') || this.input.consume('NumpadEnter') || this.input.consumeClick()) {
-        this.beginRun();
-      }
-      this.updateTitleCamera();
-      this.input.takeLook();
-      this.input.endFrame();
-      this.processDirty(6);
-      return;
-    }
-
-    if (this.frozen) {
-      this.updateCamera();
-      this.input.takeLook();
-      this.input.endFrame();
-      this.processDirty(60);
-      return;
-    }
-
-    if (this.mode === 'end') {
-      if (this.input.consume('KeyR')) this.beginRun();
-      this.input.endFrame();
-      this.processDirty(8);
-      this.updateCamera();
-      return;
-    }
-
-    if (this.mode === 'shop') {
-      this.updateShop();
-      this.input.endFrame();
-      this.processDirty(8);
-      this.updateCamera();
-      return;
-    }
-
-    this.updatePlay(dt, true);
-    this.input.endFrame();
-  }
-
-  updatePlay(dt, interactive) {
-    const player = this.player;
-    const input = this.input;
-
-    if (interactive) {
-      const look = input.takeLook();
-      player.yaw += look.x * this.lookSensitivity;
-      player.pitch -= look.y * this.lookSensitivity;
-      player.pitch = Math.max(-1.52, Math.min(1.52, player.pitch));
-      const wheel = input.takeWheel();
-      if (wheel) this.selected = (this.selected + wheel + HOTBAR.length) % HOTBAR.length;
-      for (let i = 0; i < HOTBAR.length; i++) {
-        if (input.consume(`Digit${i + 1}`)) this.selected = i;
-      }
-      if (input.consume('KeyE') && player.onGround) this.openShop();
-      if (input.consume('KeyR')) {
-        this.beginRun();
-        return;
-      }
-    }
-
-    const forward = (input.isDown('KeyW') ? 1 : 0) - (input.isDown('KeyS') ? 1 : 0);
-    const strafe = (input.isDown('KeyD') ? 1 : 0) - (input.isDown('KeyA') ? 1 : 0);
-    const controls = {
-      forward,
-      strafe,
-      jump: input.isDown('Space'),
-      sprint: input.isDown('ShiftLeft') || input.isDown('ShiftRight'),
+  refreshMarket() {
+    this.hud.setMarket(this.marketOpen, {
+      shards: this.shardsHeld,
+      pick: this.upgrades.pick,
       boots: this.upgrades.boots,
-    };
-    player.update(dt, controls, this.world);
-
-    if (player.impact > PLAYER.fallSafe && !this.upgrades.boots) {
-      const damage = (player.impact - PLAYER.fallSafe) * PLAYER.fallDamage;
-      player.health -= damage;
-      this.hud.damageFlash();
-      this.sound.hurt();
-      this.hud.showBanner(`HARD LANDING −${Math.round(damage)}`, 'gloom', 2);
-    }
-
-    this.gloom.update(dt, player, {
-      warn: (text, kind) => {
-        this.hud.showBanner(text, kind, 6);
-        this.sound.gloom();
-      },
-      hurt: () => this.sound.hurt(),
-      ash: () => {},
+      lanterns: this.lanterns,
     });
-
-    this.shards.update(dt, player, () => {
-      this.embers += 3;
-      this.sound.shard();
-      this.hud.showBanner(`SKY SHARD ${this.shards.taken} / ${SHARD_GOAL}`, 'good', 3);
-      if (this.shards.taken >= SHARD_GOAL) this.finish('win', 'shards');
-    });
-
-    if (player.pos.y > WORLD_Y + 3 || player.pos.y < -3) {
-      this.finish('lose', 'void');
-      return;
-    }
-    if (player.health <= 0) {
-      this.finish('lose', this.gloom.inGloom(player.pos.z) ? 'gloom' : 'fall');
-      return;
-    }
-
-    this.updateMining(dt, interactive);
-    this.placeCooldown = Math.max(0, this.placeCooldown - dt);
-    this.updateCamera();
-    this.processDirty(7);
   }
 
-  updateMining(dt, interactive) {
-    const player = this.player;
-    const eye = player.eye();
-    const basis = cameraBasis(player.yaw, player.pitch, player.roll);
-    const hit = raycastVoxel(this.world, eye, basis.forward, PLAYER.reach);
-    this.target = hit;
-    const mining = player.mining;
+  /** Start or resume play: hide the title, grab pointer lock and wake the audio. */
+  start() {
+    if (this.state !== 'title') return;
+    this.state = 'playing';
+    this.started = true;
+    this.hud.setTitle(false);
+    this.hud.setEnd(false);
+    this.audio.ensure();
+    this.input.requestLock();
+    this.input.mouseButtons[0] = false;
+    this.hud.toast('Mine amber FLIPSTONE to reverse gravity');
+  }
 
-    if (interactive && this.input.mouseDown & 1 && hit) {
-      if (!mining || mining.x !== hit.x || mining.y !== hit.y || mining.z !== hit.z) {
-        player.mining = { x: hit.x, y: hit.y, z: hit.z, progress: 0, tick: 0 };
-      }
-      const block = BLOCKS[this.world.get(hit.x, hit.y, hit.z)];
-      if (!block) return;
-      player.mining.progress += (dt * this.pickMult) / Math.max(0.12, block.hardness);
-      player.mining.tick += dt;
-      if (player.mining.tick > 0.18) {
-        player.mining.tick = 0;
-        this.sound.mine();
-      }
-      this.mineProgress = Math.min(1, player.mining.progress);
-      if (player.mining.progress >= 1) {
-        this.breakBlock(hit);
-        player.mining = null;
-        this.mineProgress = 0;
-      }
+  reset() {
+    this.world = new World(this.seed);
+    this.player = new Player(this.world);
+    this.shards = new ShardField(this.world);
+    this.gloom = new Gloom(this.seed);
+    this.state = 'playing';
+    this.credits = 0;
+    this.mined = 0;
+    this.shardsHeld = 0;
+    this.lanterns = 0;
+    this.upgrades = { pick: false, boots: false };
+    this.selected = 0;
+    this.target = null;
+    this.miningProgress = 0;
+    this.marketOpen = false;
+    this.deathCause = 'gloom';
+    this.ashHurtTimer = 0;
+    this.freeCamera = null;
+    this.shotUi = null;
+    this.hud.setMarket(false, { shards: 0, pick: false, boots: false, lanterns: 0 });
+    this.hud.setEnd(false);
+    this.hud.setTitle(false);
+    this.hud.toast('A fresh isle. Same seed, same shards.');
+    this.rebuildMesh();
+    this.audio.ensure();
+    this.input.requestLock();
+  }
+
+  toggleMarket(force) {
+    if (this.state !== 'playing') return;
+    const open = force === undefined ? !this.marketOpen : force;
+    this.marketOpen = open;
+    this.hud.setMarket(open, {
+      shards: this.shardsHeld,
+      pick: this.upgrades.pick,
+      boots: this.upgrades.boots,
+      lanterns: this.lanterns,
+    });
+    if (open) this.input.releaseLock();
+    else this.input.requestLock();
+  }
+
+  buy(key) {
+    const item = MARKET[key];
+    if (!item || this.state !== 'playing') return;
+    if (key === 'pick' && this.upgrades.pick) return;
+    if (key === 'boots' && this.upgrades.boots) return;
+    if (this.shardsHeld < item.cost) {
+      this.audio.fail();
+      this.hud.toast(`Need ${item.cost} Sky Shards for the ${item.name}`);
+      return;
+    }
+    this.shardsHeld -= item.cost;
+    if (key === 'pick') {
+      this.upgrades.pick = true;
+      this.player.pickLevel = 1;
+    } else if (key === 'boots') {
+      this.upgrades.boots = true;
+      this.player.boots = true;
     } else {
-      player.mining = null;
-      this.mineProgress = 0;
+      this.lanterns += 3;
+      this.hud.toast('Three lanterns added to your hotbar');
     }
-
-    if (interactive && this.input.mouseDown & 2 && hit && this.placeCooldown === 0) {
-      this.placeBlock(hit);
-    }
+    this.audio.buy();
+    this.hud.toast(`${item.name} acquired`);
+    this.refreshMarket();
   }
 
-  breakBlock(hit) {
+  raycast(maxDistance = REACH) {
+    const eye = this.cameraEye();
+    const dir = this.cameraForward();
+    let x = Math.floor(eye.x);
+    let y = Math.floor(eye.y);
+    let z = Math.floor(eye.z);
+    if (this.world.isSolid(x, y, z)) return null;
+    const stepX = dir.x > 0 ? 1 : dir.x < 0 ? -1 : 0;
+    const stepY = dir.y > 0 ? 1 : dir.y < 0 ? -1 : 0;
+    const stepZ = dir.z > 0 ? 1 : dir.z < 0 ? -1 : 0;
+    const tDeltaX = stepX === 0 ? Infinity : Math.abs(1 / dir.x);
+    const tDeltaY = stepY === 0 ? Infinity : Math.abs(1 / dir.y);
+    const tDeltaZ = stepZ === 0 ? Infinity : Math.abs(1 / dir.z);
+    let tMaxX = stepX === 0 ? Infinity : (stepX > 0 ? x + 1 - eye.x : eye.x - x) / Math.abs(dir.x);
+    let tMaxY = stepY === 0 ? Infinity : (stepY > 0 ? y + 1 - eye.y : eye.y - y) / Math.abs(dir.y);
+    let tMaxZ = stepZ === 0 ? Infinity : (stepZ > 0 ? z + 1 - eye.z : eye.z - z) / Math.abs(dir.z);
+    let nx = 0;
+    let ny = 0;
+    let nz = 0;
+    for (let i = 0; i < 160; i++) {
+      let t;
+      if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
+        t = tMaxX;
+        x += stepX;
+        tMaxX += tDeltaX;
+        nx = -stepX;
+        ny = 0;
+        nz = 0;
+      } else if (tMaxY <= tMaxZ) {
+        t = tMaxY;
+        y += stepY;
+        tMaxY += tDeltaY;
+        nx = 0;
+        ny = -stepY;
+        nz = 0;
+      } else {
+        t = tMaxZ;
+        z += stepZ;
+        tMaxZ += tDeltaZ;
+        nx = 0;
+        ny = 0;
+        nz = -stepZ;
+      }
+      if (t > maxDistance) return null;
+      if (this.world.isSolid(x, y, z)) {
+        return { x, y, z, nx, ny, nz, distance: t };
+      }
+    }
+    return null;
+  }
+
+  handleBreak(hit) {
     const id = this.world.get(hit.x, hit.y, hit.z);
-    if (id === BLOCK.AIR) return;
-    this.world.set(hit.x, hit.y, hit.z, BLOCK.AIR);
-    this.player.broken += 1;
-    this.sound.breakBlock();
-    if (id === BLOCK.FLIP) {
-      this.embers += 1;
+    if (id === AIR) return;
+    const def = blockDef(id);
+    this.world.set(hit.x, hit.y, hit.z, AIR);
+    this.meshDirty = true;
+    this.miningProgress = 0;
+    this.credits += def.value;
+    this.mined++;
+    this.audio.breakBlock();
+    if (id === LANTERN) {
+      this.hud.toast('Lantern recovered');
+      this.lanterns += 1;
+    }
+    if (def.flip) {
       this.flipGravity();
-    } else if (id === BLOCK.EMBER) {
-      const gained = 1 + (Math.random() < 0.4 ? 1 : 0);
-      this.embers += gained;
-      this.hud.showBanner(`EMBERSTONE +${gained}`, 'good', 1.6);
-    } else {
-      this.inventory[id] = (this.inventory[id] || 0) + 1;
+    }
+  }
+
+  flipGravity() {
+    this.player.flip();
+    this.audio.flip();
+    this.hud.toast(this.player.flipped ? 'GRAVITY REVERSED \u2014 you fall up' : 'GRAVITY RESTORED \u2014 you fall down');
+    if (!this.player.flipped && this.player.health > 0) {
+      this.hud.toast('The sky lets go. Brace for the ground.', 3.0);
     }
   }
 
   placeBlock(hit) {
-    const x = hit.x + hit.nx;
-    const y = hit.y + hit.ny;
-    const z = hit.z + hit.nz;
-    const id = HOTBAR[this.selected];
-    if ((this.inventory[id] || 0) <= 0) {
-      this.hud.showBanner('OUT OF THAT BLOCK', 'gloom', 1.4);
+    const px = hit.x + hit.nx;
+    const py = hit.y + hit.ny;
+    const pz = hit.z + hit.nz;
+    if (!this.world.inBounds(px, py, pz)) return;
+    if (this.world.isSolid(px, py, pz)) return;
+    if (this.overlapsPlayer(px, py, pz)) {
+      this.audio.fail();
       return;
     }
-    if (!this.world.inBounds(x, y, z)) return;
-    if (this.world.get(x, y, z) !== BLOCK.AIR) return;
-    if (this.overlapsPlayer(x, y, z)) return;
-    this.world.set(x, y, z, id);
-    this.inventory[id] -= 1;
-    this.player.placed += 1;
-    this.placeCooldown = 0.2;
-    this.sound.place();
+    const id = HOTBAR[this.selected];
+    if (id === LANTERN && this.lanterns <= 0) {
+      this.audio.fail();
+      this.hud.toast('No lanterns. Buy a bundle at the market (E).');
+      return;
+    }
+    this.world.set(px, py, pz, id);
+    if (id === LANTERN) {
+      this.lanterns--;
+      this.hud.toast('Lantern lit \u2014 the Gloom will not cross its light');
+    }
+    this.meshDirty = true;
+    this.audio.place();
   }
 
   overlapsPlayer(x, y, z) {
-    const box = this.player.bodyBox();
-    return box.maxX > x && box.minX < x + 1 && box.maxY > y && box.minY < y + 1 && box.maxZ > z && box.minZ < z + 1;
+    const p = this.player;
+    const r = PLAYER_RADIUS;
+    const g = p.gravity;
+    const minY = g > 0 ? p.feet.y : p.feet.y - PLAYER_HEIGHT;
+    const maxY = g > 0 ? p.feet.y + PLAYER_HEIGHT : p.feet.y;
+    return p.feet.x + r > x && p.feet.x - r < x + 1 && maxY > y && minY < y + 1 && p.feet.z + r > z && p.feet.z - r < z + 1;
   }
 
-  /** Breaking Flipstone turns gravity over; the sky becomes the floor. */
-  flipGravity() {
-    const player = this.player;
-    player.gravityUp = !player.gravityUp;
-    player.vel.x = 0;
-    player.vel.z = 0;
-    player.vel.y = 0;
-    player.onGround = false;
-    if (player.isStuck(this.world)) {
-      // Nudge free along the new gravity so a tight shaft never traps the player.
-      for (let i = 0; i < 8 && player.isStuck(this.world); i++) {
-        player.pos.y += player.gravityUp ? 0.3 : -0.3;
-      }
-    }
-    this.hud.flipFlash();
-    this.sound.flip();
-    this.hud.showBanner(player.gravityUp ? 'GRAVITY TURNED — THE SKY IS THE FLOOR' : 'GRAVITY RETURNED — THE HILLS ARE THE FLOOR', 'good', 4);
-    this.hint = player.gravityUp ? 'Break Flipstone under an isle to come back down' : 'Six shards: three below, three above';
-    this.hintTimer = 8;
-  }
+  update(dt) {
+    this.time += dt;
+    const pressed = this.input.consumePressed();
+    const clicks = this.input.consumeClicks();
+    this.hud.tick(dt);
 
-  openShop() {
-    this.mode = 'shop';
-    this.input.releaseLock();
-    this.sound.unlock();
-  }
-
-  closeShop() {
-    this.mode = 'play';
-    this.input.requestLock();
-  }
-
-  updateShop() {
-    if (this.input.consume('KeyE') || this.input.consume('Escape')) {
-      this.closeShop();
+    if (pressed.includes('KeyR')) {
+      this.reset();
+      this.input.endFrame();
       return;
     }
-    for (let i = 0; i < UPGRADES.length; i++) {
-      if (this.input.consume(`Digit${i + 1}`)) this.buy(UPGRADES[i].id);
+
+    if (this.state === 'title') {
+      if (clicks.length > 0 || pressed.includes('Space') || pressed.includes('Enter')) this.start();
+      this.input.endFrame();
+      return;
     }
-    let click = this.input.consumeClick();
-    while (click) {
-      if (click.button === 0) this.shopClick(click.x, click.y);
-      click = this.input.consumeClick();
+
+    if (this.freeCamera) {
+      this.input.endFrame();
+      return;
+    }
+
+    if (this.state !== 'playing') {
+      this.input.endFrame();
+      return;
+    }
+
+    if (pressed.includes('KeyE')) this.toggleMarket();
+    if (this.marketOpen) {
+      this.input.endFrame();
+      return;
+    }
+
+    for (const code of pressed) {
+      if (code.startsWith('Digit')) {
+        const n = Number(code.slice(5));
+        if (n >= 1 && n <= HOTBAR.length) this.selected = n - 1;
+      }
+    }
+
+    this.player.update(dt, this.input);
+    this.shards.update(this.player, (item) => this.onShard(item));
+    this.gloom.update(dt, this.world, {
+      onAsh: () => {
+        this.meshDirty = true;
+      },
+      onNightfall: () => {
+        this.audio.gloom();
+        this.hud.toast('NIGHTFALL \u2014 the Gloom is rolling in', 4.2);
+      },
+      onDawn: () => {
+        this.hud.toast('Dawn. The ash it left is forever.', 3.6);
+      },
+    });
+
+    this.updateMining(dt, clicks);
+    this.updateAsh(dt);
+
+    if (this.shards.collected >= this.shards.total && this.state === 'playing') this.win();
+    if (this.player.dead && this.state === 'playing') this.die();
+
+    if (this.meshDirty) this.rebuildMesh();
+    this.input.endFrame();
+  }
+
+  updateMining(dt, clicks) {
+    const hit = this.raycast();
+    this.target = hit;
+    this.miningProgress = Math.max(0, this.miningProgress - dt * 0.9);
+
+    if (this.input.mouseButtons[0] && hit) {
+      const def = blockDef(this.world.get(hit.x, hit.y, hit.z));
+      const speed = this.upgrades.pick ? 2.2 : 1;
+      this.miningProgress += (dt * speed) / Math.max(0.08, def.hardness);
+      this.mineTick += dt;
+      if (this.mineTick > 0.16) {
+        this.mineTick = 0;
+        this.audio.mine();
+      }
+      if (this.miningProgress >= 1) {
+        this.handleBreak(hit);
+        this.target = this.raycast();
+      }
+    }
+
+    for (const button of clicks) {
+      if (button === 2) {
+        if (hit) this.placeBlock(hit);
+      }
     }
   }
 
-  shopClick(x, y) {
-    const pw = Math.min(760, window.innerWidth - 60);
-    const px = window.innerWidth / 2 - pw / 2;
-    const py = window.innerHeight / 2 - 200;
-    UPGRADES.forEach((upgrade, i) => {
-      const cw = (pw - 56 - 32) / 3;
-      const cx = px + 28 + i * (cw + 16);
-      const cy = py + 108;
-      if (x >= cx && x <= cx + cw && y >= cy && y <= cy + 200) this.buy(upgrade.id);
+  updateAsh(dt) {
+    if (this.gloom.darkness < 0.45) {
+      this.ashHurtTimer = 0;
+      return;
+    }
+    const p = this.player;
+    const g = p.gravity;
+    const by = Math.floor(g > 0 ? p.feet.y - 0.2 : p.feet.y + 0.2);
+    const bx = Math.floor(p.feet.x);
+    const bz = Math.floor(p.feet.z);
+    if (this.world.get(bx, by, bz) !== 7) return;
+    this.ashHurtTimer += dt;
+    if (this.ashHurtTimer > 0.9) {
+      this.ashHurtTimer = 0;
+      this.deathCause = 'gloom';
+      this.player.damage(1);
+      this.audio.hurt();
+      this.hud.toast('Ash burns. Lantern light keeps it back.', 2.4);
+    }
+  }
+
+  onShard(item) {
+    this.credits += 12;
+    this.shardsHeld += 1;
+    this.audio.shard();
+    const left = this.shards.total - this.shards.collected;
+    this.hud.toast(`SKY SHARD \u2014 ${this.shards.collected}/${this.shards.total}${left ? `, ${left} to go` : ''}`, 3.6);
+  }
+
+  die() {
+    this.state = 'dead';
+    this.input.releaseLock();
+    this.audio.fail();
+    const gloomDeath = this.deathCause === 'gloom';
+    this.hud.setEnd(true, {
+      kicker: 'RUN OVER',
+      title: gloomDeath ? 'THE GLOOM TOOK THE ISLE' : 'THE ISLE DROPPED YOU',
+      reason: gloomDeath
+        ? 'Unlit ground turned to ash around you. Lanterns hold the Gloom back.'
+        : 'The fall was longer than your health. The Sky Boots would have saved you.',
+      shards: this.shards.collected,
+      total: this.shards.total,
+      credits: this.credits,
+      mined: this.mined,
+    });
+    this.hud.toast('Press R to rebuild the isle', 6);
+  }
+
+  win() {
+    this.state = 'won';
+    this.input.releaseLock();
+    this.audio.win();
+    this.hud.setEnd(true, {
+      kicker: 'ISLE CLEARED',
+      title: 'ALL SIX SKY SHARDS',
+      reason: 'Cave-dark and isle-ceiling shards alike, gathered. The Flipstone hums steady again.',
+      shards: this.shards.collected,
+      total: this.shards.total,
+      credits: this.credits,
+      mined: this.mined,
     });
   }
 
-  buy(id) {
-    const upgrade = UPGRADES.find((u) => u.id === id);
-    if (!upgrade || this.upgrades[id]) return;
-    if (this.embers < upgrade.cost) {
-      this.hud.showBanner('NOT ENOUGH EMBERS', 'gloom', 1.5);
-      return;
+  cameraEye() {
+    if (this.freeCamera) {
+      const e = this.freeCamera.eye;
+      return Array.isArray(e) ? { x: e[0], y: e[1], z: e[2] } : { x: e.x, y: e.y, z: e.z };
     }
-    this.embers -= upgrade.cost;
-    this.upgrades[id] = true;
-    if (id === 'pick') this.pickMult = 1.6;
-    if (id === 'lanterns') this.inventory[BLOCK.LAMP] = (this.inventory[BLOCK.LAMP] || 0) + 4;
-    this.sound.buy();
-    this.hud.showBanner(`${upgrade.name.toUpperCase()} BOUGHT`, 'good', 2);
+    const p = this.player;
+    const eye = p.eye;
+    const bob = p.bob * (p.grounded ? 1 : 0.4);
+    return { x: eye.x, y: eye.y + p.gravity * bob, z: eye.z };
   }
 
-  finish(result, cause) {
-    this.result = result;
-    this.cause = cause;
-    this.mode = 'end';
-    this.frozen = false;
-    this.input.releaseLock();
-    if (result === 'win') this.sound.win();
-    else this.sound.lose();
+  cameraForward() {
+    const yaw = this.freeCamera ? this.freeCamera.yaw : this.player.yaw;
+    const pitch = this.freeCamera ? this.freeCamera.pitch : this.player.pitch;
+    const cp = Math.cos(pitch);
+    return { x: -Math.sin(yaw) * cp, y: Math.sin(pitch), z: -Math.cos(yaw) * cp };
   }
 
-  updateCamera() {
-    const player = this.player;
-    const basis = cameraBasis(player.yaw, player.pitch, player.roll);
-    this.camera.eye = player.eye();
-    this.camera.forward = basis.forward;
-    this.camera.right = basis.right;
-    this.camera.up = basis.up;
-    this.camera.fov = (this.input.isDown('ShiftLeft') ? 76 : 72) * (Math.PI / 180);
+  cameraYawPitch() {
+    return this.freeCamera
+      ? { yaw: this.freeCamera.yaw, pitch: this.freeCamera.pitch, flipped: this.freeCamera.flipped }
+      : { yaw: this.player.yaw, pitch: this.player.pitch, flipped: this.player.flipped };
   }
 
-  updateTitleCamera() {
-    const spawn = this.world.spawn;
-    const angle = this.time * 0.14;
-    const eye = [spawn.x + Math.sin(angle) * 34, spawn.y + 24, spawn.z + Math.cos(angle) * 34];
-    const target = [spawn.x, spawn.y + 14, spawn.z];
-    const forward = normalize([target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]]);
-    const right = normalize(cross(forward, [0, 1, 0]));
-    const up = cross(right, forward);
-    this.camera.eye = eye;
-    this.camera.forward = forward;
-    this.camera.right = right;
-    this.camera.up = up;
-    this.camera.fov = 1.12;
-  }
-
-  /** Re-meshes a slice of the dirty chunks so edits never stall a frame. */
-  processDirty(milliseconds) {
-    if (this.world.dirty.size === 0) return;
-    const start = performance.now();
-    const keys = Array.from(this.world.dirty);
-    for (const key of keys) {
-      this.world.dirty.delete(key);
-      const [cx, cy, cz] = key.split(',').map(Number);
-      const mesh = buildChunkMesh(this.world, cx, cy, cz);
-      this.renderer.setChunk(key, mesh);
-      if (performance.now() - start > milliseconds) break;
-    }
-  }
-
-  buildEnvironment() {
-    const night = this.gloom.strength;
-    const zenith = mix(SKY.dayZenith, SKY.nightZenith, night);
-    const horizon = mix(SKY.dayHorizon, SKY.nightHorizon, night);
-    const fog = mix(horizon, SKY.gloom, this.gloom.strength * 0.45);
-    const angle = this.gloom.time * Math.PI * 2 - Math.PI / 2;
-    const sunDir = normalize([Math.cos(angle), Math.sin(angle), 0.35]);
-    const lamps = this.world.lamps.slice();
-    if (this.upgrades.lanterns) {
-      const eye = this.camera.eye;
-      lamps.push({ x: eye[0], y: eye[1], z: eye[2] });
-    }
+  buildView() {
+    const eye = this.cameraEye();
+    const { yaw, pitch, flipped } = this.cameraYawPitch();
+    const cp = Math.cos(pitch);
+    const forward = [-Math.sin(yaw) * cp, Math.sin(pitch), -Math.cos(yaw) * cp];
+    let rx = -forward[2];
+    let ry = 0;
+    let rz = forward[0];
+    const rlen = Math.hypot(rx, ry, rz) || 1;
+    rx /= rlen;
+    rz /= rlen;
+    let ux = ry * forward[2] - rz * forward[1];
+    let uy = rz * forward[0] - rx * forward[2];
+    let uz = rx * forward[1] - ry * forward[0];
+    const ulen = Math.hypot(ux, uy, uz) || 1;
+    ux /= ulen;
+    uy /= ulen;
+    uz /= ulen;
+    const sign = flipped ? -1 : 1;
+    const up = [ux * sign, uy * sign, uz * sign];
+    const eyeArr = [eye.x, eye.y, eye.z];
+    const view = new Float32Array(16);
+    lookAt(view, eyeArr, [eye.x + forward[0], eye.y + forward[1], eye.z + forward[2]], up);
+    const proj = new Float32Array(16);
+    const aspect = Math.max(0.1, this.canvas.clientWidth / Math.max(1, this.canvas.clientHeight));
+    perspective(proj, ((this.freeCamera?.fov || 72) * Math.PI) / 180, aspect, 0.08, 260);
     return {
-      zenith,
-      horizon,
-      fog,
-      sunDir,
-      night,
-      lamps,
-      gloomFront: this.gloom.front,
-      gloomStrength: this.gloom.strength,
-      fogNear: FOG_NEAR,
-      fogFar: FOG_FAR,
+      view,
+      proj,
+      eye: eyeArr,
+      forward,
+      right: [view[0], view[4], view[8]],
+      up: [view[1], view[5], view[9]],
+      flipped,
     };
   }
 
-  render() {
-    this.renderer.render(this.camera, this.buildEnvironment());
-    this.shardSprites = [];
-    for (const shard of this.shards.positions()) {
-      const projected = this.renderer.project(shard, this.hud.width, this.hud.height);
-      if (projected) this.shardSprites.push(projected);
-    }
-    this.hud.draw({
-      mode: this.mode,
+  hudState() {
+    const total = this.shards.total;
+    const collected = this.shards.collected;
+    const objective =
+      collected >= total
+        ? 'All six Sky Shards recovered. The isle is yours. R rebuilds it.'
+        : collected > 0
+          ? `Keep going: ${total - collected} shard${total - collected === 1 ? '' : 's'} still missing. Mine Flipstone to reach the isle ceilings.`
+          : OBJECTIVE_BASE;
+    const state = {
       player: this.player,
-      shards: this.shards,
-      embers: this.embers,
-      gloom: this.gloom,
-      upgrades: this.upgrades,
-      inventory: this.inventory,
+      credits: this.credits,
+      shards: collected,
+      totalShards: total,
+      objective,
       selected: this.selected,
-      target: this.target ? BLOCKS[this.world.get(this.target.x, this.target.y, this.target.z)]?.name || '' : null,
-      mineProgress: this.mineProgress,
-      hint: this.hint,
-      shardSprites: this.shardSprites,
-      result: this.result,
-      cause: this.cause,
-    });
+      hotbar: HOTBAR.map((id) => ({ id, count: id === LANTERN ? this.lanterns : undefined })),
+      mining: {
+        progress: this.miningProgress,
+        name: this.target ? blockDef(this.world.get(this.target.x, this.target.y, this.target.z)).name : '',
+      },
+      day: Math.floor(this.gloom.clock / DAY_LENGTH) + 1,
+      timeLabel: this.gloom.timeLabel,
+      dayPhase: this.gloom.phase,
+      darkness: this.gloom.darkness,
+      gloomWarning: this.gloom.isNight && this.gloom.darkness > 0.35,
+      time: this.time,
+      hudHidden: false,
+    };
+    if (this.shotUi) Object.assign(state, this.shotUi);
+    return state;
   }
-}
 
-function normalize(v) {
-  const length = Math.hypot(v[0], v[1], v[2]) || 1;
-  return [v[0] / length, v[1] / length, v[2] / length];
-}
+  render(sceneOverride) {
+    const cam = this.buildView();
+    if (this.meshDirty) this.rebuildMesh();
+    const palette = this.gloom.palette();
+    const phase = this.gloom.phase;
+    const elev = Math.sin(phase * Math.PI * 2);
+    const sunX = 0.5 + 0.4 * Math.cos(phase * Math.PI * 2);
+    const sunY = 0.16 + elev * 0.62;
+    const sunStrength = Math.max(0, Math.min(1, elev * 1.8)) * (1 - this.gloom.darkness * 0.9) + 0.06;
 
-function cross(a, b) {
-  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const glows = this.shards.glowing();
+    for (const lantern of this.world.lanterns) {
+      glows.push({
+        x: lantern.x,
+        y: lantern.y,
+        z: lantern.z,
+        size: 3.2,
+        color: [1.0, 0.66, 0.24],
+        alpha: 0.5 + Math.sin(this.time * 2.7 + lantern.x) * 0.08,
+      });
+    }
+
+    const scene = {
+      proj: cam.proj,
+      view: cam.view,
+      eye: cam.eye,
+      right: cam.right,
+      up: cam.up,
+      fogColor: palette.fog,
+      fogStart: this.gloom.darkness > 0.5 ? 18 : 26,
+      fogEnd: this.gloom.darkness > 0.5 ? 74 : 112,
+      skyTop: palette.top,
+      skyBottom: palette.bottom,
+      sunX,
+      sunY,
+      sunStrength,
+      shards: this.shards.visible(),
+      glowPoints: glows,
+      highlight: this.target,
+      time: this.freeCamera ? 4.25 : this.time,
+    };
+    if (sceneOverride) Object.assign(scene, sceneOverride);
+    this.renderer.draw(scene);
+    this.hud.draw(this.hudState());
+  }
+
+  /** Draw the title vista: a slow pan across the isles before the run starts. */
+  renderTitle() {
+    if (!this.freeCamera) {
+      this.freeCamera = {
+        eye: [32.5, 35.5, 51.5],
+        yaw: 0.02 + Math.sin(this.time * 0.06) * 0.05,
+        pitch: -0.07,
+        flipped: false,
+        fov: 74,
+      };
+      this.hudStateTitle = true;
+    }
+    this.render();
+    this.freeCamera = null;
+  }
 }

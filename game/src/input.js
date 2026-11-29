@@ -1,90 +1,94 @@
-// Keyboard and mouse, with the title screen's click-to-capture pointer lock. One-shot
-// presses (E for the market, R to restart, 1-4 for the hotbar) are queued so a frame
-// never misses a key that was tapped between updates.
+// Keyboard, mouse and pointer lock. The game polls held keys, and this module buffers
+// mouse deltas and one-shot presses so nothing is missed between frames.
 export class Input {
   constructor(canvas) {
     this.canvas = canvas;
-    this.held = new Set();
-    this.pressed = new Set();
-    this.mouseDown = 0;
-    this.clicks = [];
+    this.keys = new Set();
+    this.pressedKeys = [];
+    this.mouseButtons = [false, false, false];
+    this.pressedButtons = [];
     this.lookX = 0;
     this.lookY = 0;
-    this.wheel = 0;
     this.locked = false;
+    this.onLockChange = null;
+    this.enabled = true;
 
     window.addEventListener('keydown', (event) => {
-      if (!this.held.has(event.code)) this.pressed.add(event.code);
-      this.held.add(event.code);
-      if (['Space', 'ArrowUp', 'ArrowDown', 'Tab'].includes(event.code)) event.preventDefault();
+      if (!this.enabled) return;
+      if (['Space', 'Tab', 'KeyE', 'KeyR'].includes(event.code)) event.preventDefault();
+      if (!this.keys.has(event.code)) this.pressedKeys.push(event.code);
+      this.keys.add(event.code);
     });
-    window.addEventListener('keyup', (event) => this.held.delete(event.code));
-    window.addEventListener('blur', () => this.held.clear());
+    window.addEventListener('keyup', (event) => {
+      this.keys.delete(event.code);
+    });
+    window.addEventListener('blur', () => {
+      this.keys.clear();
+      this.mouseButtons = [false, false, false];
+    });
+
+    document.addEventListener('mousemove', (event) => {
+      if (!this.locked) return;
+      this.lookX += event.movementX || 0;
+      this.lookY += event.movementY || 0;
+    });
 
     canvas.addEventListener('mousedown', (event) => {
-      this.mouseDown |= event.button === 2 ? 2 : 1;
-      this.clicks.push({ x: event.clientX, y: event.clientY, button: event.button });
-      if (!this.locked && event.button === 0) this.requestLock();
+      event.preventDefault();
+      if (event.button < 3) {
+        this.mouseButtons[event.button] = true;
+        this.pressedButtons.push(event.button);
+      }
+      this.requestLock();
     });
     window.addEventListener('mouseup', (event) => {
-      this.mouseDown &= ~(event.button === 2 ? 2 : 1);
+      if (event.button < 3) this.mouseButtons[event.button] = false;
     });
-    canvas.addEventListener('contextmenu', (event) => event.preventDefault());
-    window.addEventListener('mousemove', (event) => {
-      if (!this.locked) return;
-      this.lookX += event.movementX;
-      this.lookY += event.movementY;
-    });
-    canvas.addEventListener(
-      'wheel',
-      (event) => {
-        this.wheel += Math.sign(event.deltaY);
-        event.preventDefault();
-      },
-      { passive: false },
-    );
+    window.addEventListener('contextmenu', (event) => event.preventDefault());
+
     document.addEventListener('pointerlockchange', () => {
       this.locked = document.pointerLockElement === this.canvas;
+      if (!this.locked) this.mouseButtons = [false, false, false];
+      if (this.onLockChange) this.onLockChange(this.locked);
     });
   }
 
   requestLock() {
-    if (this.canvas.requestPointerLock) this.canvas.requestPointerLock();
+    if (this.locked) return;
+    const result = this.canvas.requestPointerLock?.();
+    if (result && typeof result.catch === 'function') result.catch(() => {});
   }
 
   releaseLock() {
-    if (document.pointerLockElement) document.exitPointerLock();
+    if (document.pointerLockElement) document.exitPointerLock?.();
   }
 
-  isDown(code) {
-    return this.held.has(code);
+  down(code) {
+    return this.keys.has(code);
   }
 
-  consume(code) {
-    if (!this.pressed.has(code)) return false;
-    this.pressed.delete(code);
-    return true;
-  }
-
-  consumeClick() {
-    return this.clicks.length ? this.clicks.shift() : null;
-  }
-
-  takeLook() {
-    const out = { x: this.lookX, y: this.lookY };
+  consumeLook() {
+    const dx = this.lookX;
+    const dy = this.lookY;
     this.lookX = 0;
     this.lookY = 0;
-    return out;
+    return { dx, dy };
   }
 
-  takeWheel() {
-    const value = this.wheel;
-    this.wheel = 0;
-    return value;
+  consumePressed() {
+    const list = this.pressedKeys;
+    this.pressedKeys = [];
+    return list;
+  }
+
+  consumeClicks() {
+    const list = this.pressedButtons;
+    this.pressedButtons = [];
+    return list;
   }
 
   endFrame() {
-    this.pressed.clear();
-    this.clicks.length = 0;
+    this.pressedKeys = [];
+    this.pressedButtons = [];
   }
 }

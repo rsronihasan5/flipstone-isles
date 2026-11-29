@@ -1,105 +1,127 @@
-// Turns a 16x16x16 chunk of blocks into one drawable buffer, dropping every face that
-// sits against another solid block. Each vertex carries a colour with three things baked
-// in: the block's own palette, which way the face turns, and corner ambient occlusion.
-// That is what makes a flat-coloured voxel wall read as carved stone.
-import { BLOCK, BLOCKS, CHUNK } from './config.js';
-import { hash3 } from './random.js';
+// Turns the voxel volume into triangles: one quad per exposed face, with the texture tile
+// and the face's directional shade baked into each vertex. Top faces are brightest, sides
+// mid, bottoms darkest, which is what keeps the world from reading as flat green walls.
+import { FACE_SHADE, blockDef } from './config.js';
+import { ATLAS_SIZE } from './textures.js';
 
-// One entry per face: its normal, the two axes that span it, and its four corners in
-// perimeter order (so two triangles cover the quad without a seam).
-const FACES = [
-  { n: [1, 0, 0], u: [0, 0, 1], v: [0, 1, 0], corners: [[0, 0], [1, 0], [1, 1], [0, 1]], shade: 0.74 },
-  { n: [-1, 0, 0], u: [0, 0, 1], v: [0, 1, 0], corners: [[1, 0], [0, 0], [0, 1], [1, 1]], shade: 0.74 },
-  { n: [0, 1, 0], u: [1, 0, 0], v: [0, 0, 1], corners: [[0, 0], [1, 0], [1, 1], [0, 1]], shade: 1.0 },
-  { n: [0, -1, 0], u: [1, 0, 0], v: [0, 0, 1], corners: [[0, 1], [1, 1], [1, 0], [0, 0]], shade: 0.52 },
-  { n: [0, 0, 1], u: [1, 0, 0], v: [0, 1, 0], corners: [[0, 0], [1, 0], [1, 1], [0, 1]], shade: 0.88 },
-  { n: [0, 0, -1], u: [1, 0, 0], v: [0, 1, 0], corners: [[1, 0], [0, 0], [0, 1], [1, 1]], shade: 0.88 },
+const TS = 16;
+
+// Vertices of each face, counter-clockwise seen from outside the block.
+const FACE_VERTS = [
+  [[1, 0, 1], [1, 0, 0], [1, 1, 0], [1, 1, 1]], // +X
+  [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]], // -X
+  [[0, 1, 1], [1, 1, 1], [1, 1, 0], [0, 1, 0]], // +Y
+  [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]], // -Y
+  [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]], // +Z
+  [[1, 0, 0], [0, 0, 0], [0, 1, 0], [1, 1, 0]], // -Z
 ];
 
-const sign = (c) => (c === 0 ? -1 : 1);
+const FACE_UVS = [
+  [[0, 1], [1, 1], [1, 0], [0, 0]],
+  [[0, 1], [1, 1], [1, 0], [0, 0]],
+  [[0, 1], [1, 1], [1, 0], [0, 0]],
+  [[0, 0], [1, 0], [1, 1], [0, 1]],
+  [[0, 1], [1, 1], [1, 0], [0, 0]],
+  [[0, 1], [1, 1], [1, 0], [0, 0]],
+];
 
-/** One corner's ambient occlusion: 1 when open, 0.46 when wedged into two walls. */
-function cornerOcclusion(world, x, y, z, face, corner) {
-  const n = face.n;
-  const u = face.u;
-  const v = face.v;
-  const du = sign(corner[0]);
-  const dv = sign(corner[1]);
-  const sx = x + n[0] + du * u[0];
-  const sy = y + n[1] + du * u[1];
-  const sz = z + n[2] + du * u[2];
-  const tx = x + n[0] + dv * v[0];
-  const ty = y + n[1] + dv * v[1];
-  const tz = z + n[2] + dv * v[2];
-  const cx = sx + dv * v[0];
-  const cy = sy + dv * v[1];
-  const cz = sz + dv * v[2];
-  const side1 = world.isSolid(sx, sy, sz) ? 1 : 0;
-  const side2 = world.isSolid(tx, ty, tz) ? 1 : 0;
-  const wedge = world.isSolid(cx, cy, cz) ? 1 : 0;
-  if (side1 && side2) return 0.46;
-  return 1 - 0.19 * (side1 + side2 + wedge);
+const NEIGHBORS = [
+  [1, 0, 0],
+  [-1, 0, 0],
+  [0, 1, 0],
+  [0, -1, 0],
+  [0, 0, 1],
+  [0, 0, -1],
+];
+
+const INSET = 0.6;
+const SPAN = TS - INSET * 2;
+
+export class MeshData {
+  constructor(vertices, faces) {
+    this.vertices = vertices;
+    this.faces = faces;
+  }
 }
 
-/**
- * Builds the chunk at chunk coordinates (cx, cy, cz).
- * Returns null for a chunk with nothing to draw, else interleaved vertex data and indices.
- */
-export function buildChunkMesh(world, cx, cy, cz) {
-  const verts = [];
-  const indices = [];
-  const ox = cx * CHUNK;
-  const oy = cy * CHUNK;
-  const oz = cz * CHUNK;
+export function buildWorldMesh(world) {
+  const values = [];
+  const size = world.size;
+  const height = world.height;
+  const data = world.data;
+  let faces = 0;
 
-  for (let ly = 0; ly < CHUNK; ly++) {
-    for (let lz = 0; lz < CHUNK; lz++) {
-      for (let lx = 0; lx < CHUNK; lx++) {
-        const x = ox + lx;
-        const y = oy + ly;
-        const z = oz + lz;
-        const id = world.get(x, y, z);
-        if (id === BLOCK.AIR) continue;
-        const def = BLOCKS[id];
-        if (!def) continue;
-        const tint = 0.94 + hash3(world.seed ^ 0x99, x, y, z) * 0.12;
+  for (let y = 0; y < height; y++) {
+    for (let z = 0; z < size; z++) {
+      let index = (y * size + z) * size;
+      for (let x = 0; x < size; x++, index++) {
+        const id = data[index];
+        if (id === 0) continue;
+        const def = blockDef(id);
+        if (!def.solid) continue;
 
-        for (const face of FACES) {
-          const nx = x + face.n[0];
-          const ny = y + face.n[1];
-          const nz = z + face.n[2];
+        for (let f = 0; f < 6; f++) {
+          const n = NEIGHBORS[f];
+          const nx = x + n[0];
+          const ny = y + n[1];
+          const nz = z + n[2];
           if (world.isSolid(nx, ny, nz)) continue;
 
-          const base = face.n[1] === 1 ? def.colors.top : face.n[1] === -1 ? def.colors.bottom : def.colors.side;
-          const open = world.isSkyOpen(nx, ny, nz);
-          const sky = def.glow ? 1.0 : open ? 1.0 : 0.34;
-          const emissive = def.glow ? 1.28 : 1.0;
-          const start = verts.length / 7;
+          const tile = f === 2 ? def.tiles[0] : f === 3 ? def.tiles[2] : def.tiles[1];
+          const tx = tile % 4;
+          const ty = Math.floor(tile / 4);
+          const u0 = (tx * TS + INSET) / ATLAS_SIZE;
+          const v0 = (ty * TS + INSET) / ATLAS_SIZE;
+          const u1 = (tx * TS + INSET + SPAN) / ATLAS_SIZE;
+          const v1 = (ty * TS + INSET + SPAN) / ATLAS_SIZE;
 
-          for (const corner of face.corners) {
-            const ao = cornerOcclusion(world, x, y, z, face, corner);
-            const along = corner[0] * face.u[0] + corner[1] * face.v[0];
-            const alongY = corner[0] * face.u[1] + corner[1] * face.v[1];
-            const alongZ = corner[0] * face.u[2] + corner[1] * face.v[2];
-            const px = x + (face.n[0] > 0 ? 1 : 0) + along;
-            const py = y + (face.n[1] > 0 ? 1 : 0) + alongY;
-            const pz = z + (face.n[2] > 0 ? 1 : 0) + alongZ;
-            const lit = sky * face.shade * ao * tint * emissive;
-            verts.push(px, py, pz, base[0] * tint, base[1] * tint, base[2] * tint, Math.min(1.25, lit));
+          const verts = FACE_VERTS[f];
+          const uvs = FACE_UVS[f];
+          const shade = FACE_SHADE[f];
+          // Two triangles per quad, each corner emitted in full: TRIANGLES, not a strip.
+          for (const i of [0, 1, 2, 0, 2, 3]) {
+            const v = verts[i];
+            const uv = uvs[i];
+            const u = u0 + (u1 - u0) * uv[0];
+            const texV = v0 + (v1 - v0) * uv[1];
+            values.push(x + v[0], y + v[1], z + v[2], u, texV, shade);
           }
-          indices.push(start, start + 1, start + 2, start, start + 2, start + 3);
+          faces++;
         }
       }
     }
   }
 
-  if (indices.length === 0) return null;
-  return {
-    vertices: new Float32Array(verts),
-    indices: new Uint32Array(indices),
-    vertexCount: verts.length / 7,
-    indexCount: indices.length,
-  };
+  return new MeshData(new Float32Array(values), faces);
 }
 
-export const STRIDE_FLOATS = 7; // x, y, z, r, g, b, light
+// A unit cube for the spinning shards and the block highlight.
+export function buildCube() {
+  const values = [];
+  for (let f = 0; f < 6; f++) {
+    const verts = FACE_VERTS[f];
+    const n = NEIGHBORS[f];
+    for (const i of [0, 1, 2, 0, 2, 3]) {
+      const v = verts[i];
+      values.push(v[0] - 0.5, v[1] - 0.5, v[2] - 0.5, n[0], n[1], n[2]);
+    }
+  }
+  return new Float32Array(values);
+}
+
+export function buildCubeEdges() {
+  const e = 0.502;
+  const lines = [];
+  const corners = [];
+  for (let i = 0; i < 8; i++) {
+    corners.push([(i & 1 ? 1 : 0) * 2 * e - e, (i & 2 ? 1 : 0) * 2 * e - e, (i & 4 ? 1 : 0) * 2 * e - e]);
+  }
+  for (let i = 0; i < 8; i++) {
+    for (let bit = 1; bit <= 4; bit <<= 1) {
+      if (i & bit) continue;
+      const j = i | bit;
+      lines.push(...corners[i], ...corners[j]);
+    }
+  }
+  return new Float32Array(lines);
+}

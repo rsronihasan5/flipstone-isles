@@ -1,39 +1,163 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Flipstone Isles</title>
-    <style>
-      html,
-      body {
-        margin: 0;
-        height: 100%;
-        overflow: hidden;
-        background: #0b1418;
-        font-family: ui-sans-serif, system-ui, sans-serif;
-        color: #eaf5f0;
-      }
-      canvas {
-        position: fixed;
-        inset: 0;
-        display: block;
-        width: 100%;
-        height: 100%;
-      }
-      #view {
-        cursor: crosshair;
-        z-index: 0;
-      }
-      #hud {
-        pointer-events: none;
-        z-index: 1;
-      }
-    </style>
-  </head>
-  <body>
-    <canvas id="view"></canvas>
-    <canvas id="hud"></canvas>
-    <script type="module" src="src/main.js"></script>
-  </body>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Flipstone Isles</title>
+<style>
+  :root {
+    --amber: #f5b64b;
+    --amber-hot: #ffd98a;
+    --cyan: #86e8ff;
+    --ink: #0a0c10;
+    --panel: rgba(10, 12, 16, 0.82);
+    --line: rgba(255, 226, 170, 0.22);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #07090d; }
+  body { font-family: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace; color: #f3ead9; }
+  #stage { position: fixed; inset: 0; }
+  #view, #hud { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #view { background: #0b1622; }
+  #hud { pointer-events: none; }
+  .hidden { display: none !important; }
+
+  /* ---- title ---- */
+  #title {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    pointer-events: none; background: radial-gradient(ellipse at 50% 55%, rgba(5, 8, 14, 0.04), rgba(5, 8, 14, 0.5) 82%);
+  }
+  .title-card { width: min(760px, 88vw); text-align: center; padding: 30px 36px 26px; }
+  .eyebrow { color: var(--amber); letter-spacing: 0.42em; font-size: 11px; opacity: 0.9; }
+  h1 {
+    margin: 14px 0 8px; font-size: clamp(44px, 8vw, 86px); line-height: 0.92; letter-spacing: 0.06em;
+    font-weight: 800; color: #ffe7b8;
+    text-shadow: 0 0 24px rgba(245, 182, 75, 0.35), 0 5px 0 #6b4316, 0 8px 26px rgba(0, 0, 0, 0.75);
+  }
+  .title-card h1 span { color: var(--cyan); text-shadow: 0 0 22px rgba(134, 232, 255, 0.4), 0 5px 0 #1f4f5c, 0 8px 26px rgba(0, 0, 0, 0.75); }
+  .tagline { margin: 14px auto 20px; max-width: 540px; color: #e6ddcf; font-size: 14px; line-height: 1.6; }
+  .keys { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px 18px; max-width: 620px; margin: 0 auto 22px; text-align: left; }
+  .keys div { font-size: 12px; color: #cfc6b8; }
+  .keys b { display: inline-block; min-width: 58px; color: var(--amber-hot); font-weight: 700; }
+  .play {
+    display: inline-block; padding: 11px 26px; border: 1px solid var(--amber);
+    color: var(--ink); background: linear-gradient(180deg, #ffd98a, #eaa63a);
+    font-weight: 800; letter-spacing: 0.22em; font-size: 13px;
+    box-shadow: 0 0 26px rgba(245, 182, 75, 0.35), inset 0 -2px 0 rgba(120, 70, 10, 0.35);
+    animation: pulse 2.2s ease-in-out infinite;
+  }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.72; } }
+  .subline { margin-top: 14px; font-size: 11px; letter-spacing: 0.18em; color: #8ea3b5; }
+
+  /* ---- end ---- */
+  #end {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(ellipse at 50% 45%, rgba(38, 8, 40, 0.55), rgba(4, 3, 9, 0.94) 76%);
+    pointer-events: none;
+  }
+  .end-card { width: min(660px, 90vw); text-align: center; padding: 34px 38px; border: 1px solid rgba(214, 122, 255, 0.35); background: rgba(12, 8, 18, 0.72); box-shadow: 0 0 70px rgba(120, 40, 180, 0.25); }
+  .end-card .kicker { color: #c88cff; letter-spacing: 0.4em; font-size: 11px; }
+  .end-card h2 { margin: 12px 0 6px; font-size: clamp(30px, 4.6vw, 48px); line-height: 1.05; color: #f2dcff; text-shadow: 0 0 26px rgba(190, 120, 255, 0.4); }
+  .end-card p { color: #bdb2c9; font-size: 13px; line-height: 1.6; margin: 10px 0 0; }
+  .end-stats { display: flex; gap: 26px; justify-content: center; margin: 20px 0 4px; }
+  .end-stats div { font-size: 11px; letter-spacing: 0.16em; color: #8f83a0; }
+  .end-stats b { display: block; font-size: 24px; color: #f5e9ff; letter-spacing: 0; margin-top: 4px; }
+  .again { margin-top: 18px; color: var(--amber-hot); font-size: 12px; letter-spacing: 0.2em; }
+
+  /* ---- market ---- */
+  #market {
+    position: absolute; right: 22px; top: 50%; transform: translateY(-50%); width: 330px;
+    background: var(--panel); border: 1px solid var(--line); box-shadow: 0 18px 60px rgba(0, 0, 0, 0.6), 0 0 40px rgba(245, 182, 75, 0.08);
+    padding: 18px; backdrop-filter: blur(3px);
+  }
+  #market header { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 1px solid var(--line); padding-bottom: 10px; }
+  #market header b { color: var(--amber); letter-spacing: 0.16em; font-size: 13px; }
+  #market header span { color: #8c8578; font-size: 10px; letter-spacing: 0.12em; }
+  .shardline { margin: 12px 0 14px; font-size: 11px; letter-spacing: 0.14em; color: #a99f90; }
+  .shardline b { color: var(--cyan); font-size: 18px; margin-left: 8px; }
+  .item {
+    display: flex; gap: 10px; align-items: center; width: 100%; text-align: left; cursor: pointer;
+    background: rgba(255, 255, 255, 0.035); border: 1px solid rgba(255, 255, 255, 0.1);
+    color: #eee5d6; padding: 10px; margin-bottom: 8px; font-family: inherit;
+  }
+  .item:hover:not(:disabled) { border-color: var(--amber); background: rgba(245, 182, 75, 0.1); }
+  .item:disabled { cursor: default; opacity: 0.38; }
+  .item .ico { font-size: 20px; width: 26px; text-align: center; color: var(--amber-hot); }
+  .item .info { flex: 1; }
+  .item .info b { display: block; font-size: 12px; letter-spacing: 0.08em; }
+  .item .info i { display: block; font-style: normal; font-size: 10px; color: #a49a8a; margin-top: 3px; line-height: 1.4; }
+  .item .cost { color: var(--cyan); font-size: 12px; white-space: nowrap; }
+  .market-note { font-size: 10px; color: #7f776c; line-height: 1.5; margin-top: 8px; }
+
+  @media (max-width: 720px) {
+    .keys { grid-template-columns: repeat(2, 1fr); }
+    #market { right: 10px; width: 290px; }
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="view" aria-label="Flipstone Isles, a first-person voxel island where mining amber Flipstone reverses gravity"></canvas>
+  <canvas id="hud"></canvas>
+
+  <div id="title">
+    <div class="title-card">
+      <div class="eyebrow">MAKE.FUN &middot; MAKE MINECRAFT</div>
+      <h1>FLIPSTONE<br><span>ISLES</span></h1>
+      <p class="tagline">A voxel isle where gravity answers to amber. Mine Flipstone, fall into the sky,
+        walk the underside of a floating island, and bring home six Sky Shards before the Gloom eats the grass.</p>
+      <div class="keys">
+        <div><b>WASD</b> move</div>
+        <div><b>SPACE</b> jump</div>
+        <div><b>MOUSE</b> look</div>
+        <div><b>LMB</b> mine</div>
+        <div><b>RMB</b> place</div>
+        <div><b>1&ndash;4</b> block</div>
+        <div><b>E</b> market</div>
+        <div><b>R</b> rebuild isle</div>
+        <div><b>ESC</b> release mouse</div>
+      </div>
+      <div class="play">CLICK TO PLAY</div>
+      <div class="subline">NO DOWNLOADS &middot; NO NETWORK &middot; RUNS OFFLINE</div>
+    </div>
+  </div>
+
+  <div id="end" class="hidden">
+    <div class="end-card">
+      <div class="kicker" id="end-kicker">RUN OVER</div>
+      <h2 id="end-title">THE GLOOM TOOK THE ISLE</h2>
+      <p id="end-reason">Unlit ground turned to ash around you.</p>
+      <div class="end-stats">
+        <div>SKY SHARDS<b id="end-shards">0 / 6</b></div>
+        <div>CREDITS<b id="end-credits">0</b></div>
+        <div>BLOCKS MINED<b id="end-mined">0</b></div>
+      </div>
+      <div class="again">PRESS R TO REBUILD THE ISLE</div>
+    </div>
+  </div>
+
+  <aside id="market" class="hidden" aria-label="Flipper's Market">
+    <header><b>FLIPPER'S MARKET</b><span>E TO CLOSE</span></header>
+    <div class="shardline">SKY SHARDS<b id="market-shards">0</b></div>
+    <button class="item" data-buy="pick">
+      <span class="ico">&#9935;</span>
+      <span class="info"><b>AMBER PICK</b><i id="desc-pick">Mines 2.2x faster and cracks stone sooner.</i></span>
+      <span class="cost">2 &#10022;</span>
+    </button>
+    <button class="item" data-buy="boots">
+      <span class="ico">&#9650;</span>
+      <span class="info"><b>SKY BOOTS</b><i id="desc-boots">Jump higher and land safe from any fall.</i></span>
+      <span class="cost">2 &#10022;</span>
+    </button>
+    <button class="item" data-buy="lanterns">
+      <span class="ico">&#10022;</span>
+      <span class="info"><b>LANTERN BUNDLE</b><i id="desc-lanterns">Three lanterns. Placed light holds the Gloom back.</i></span>
+      <span class="cost">1 &#10022;</span>
+    </button>
+    <div class="market-note">Shards come from caves and the ceilings of floating isles. Lanterns keep a 7-block ring of grass alive at night.</div>
+  </aside>
+</div>
+<script type="module" src="./src/main.js"></script>
+</body>
 </html>

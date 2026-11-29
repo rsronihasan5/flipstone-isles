@@ -1,203 +1,295 @@
-// The body that walks both ways up. Gravity is a signed axis: +1 pulls toward the sky
-// after a Flipstone breaks, -1 pulls back to the hills. Collision is a plain AABB against
-// the voxel grid resolved one axis at a time, and the eye sits at the body's head so the
-// camera turns over with the player.
-import { PLAYER } from './config.js';
+// The first-person player. Gravity can point down (normal) or up (flipped); the body's
+// collision box hangs from whichever surface is holding it, the camera rolls 180 degrees,
+// and mouse looking inverts so the flipped view still steers where it feels it should.
+import {
+  EYE_HEIGHT,
+  GRAVITY,
+  JUMP_SPEED,
+  PLAYER_HEIGHT,
+  PLAYER_RADIUS,
+  TERMINAL_SPEED,
+  WALK_SPEED,
+} from './config.js';
 
-/** Walks the voxel grid along a ray and returns the first solid block plus the face hit. */
-export function raycastVoxel(world, origin, direction, maxDistance) {
-  let x = Math.floor(origin[0]);
-  let y = Math.floor(origin[1]);
-  let z = Math.floor(origin[2]);
-  const stepX = direction[0] > 0 ? 1 : direction[0] < 0 ? -1 : 0;
-  const stepY = direction[1] > 0 ? 1 : direction[1] < 0 ? -1 : 0;
-  const stepZ = direction[2] > 0 ? 1 : direction[2] < 0 ? -1 : 0;
-  const deltaX = stepX === 0 ? Infinity : Math.abs(1 / direction[0]);
-  const deltaY = stepY === 0 ? Infinity : Math.abs(1 / direction[1]);
-  const deltaZ = stepZ === 0 ? Infinity : Math.abs(1 / direction[2]);
-  let maxX = stepX === 0 ? Infinity : (stepX > 0 ? x + 1 - origin[0] : origin[0] - x) * deltaX;
-  let maxY = stepY === 0 ? Infinity : (stepY > 0 ? y + 1 - origin[1] : origin[1] - y) * deltaY;
-  let maxZ = stepZ === 0 ? Infinity : (stepZ > 0 ? z + 1 - origin[2] : origin[2] - z) * deltaZ;
-  let normal = [0, 0, 0];
-  let travelled = 0;
-
-  while (travelled <= maxDistance) {
-    if (world.isSolid(x, y, z) && world.inBounds(x, y, z)) {
-      return { x, y, z, nx: normal[0], ny: normal[1], nz: normal[2] };
-    }
-    if (maxX < maxY && maxX < maxZ) {
-      x += stepX;
-      travelled = maxX;
-      maxX += deltaX;
-      normal = [-stepX, 0, 0];
-    } else if (maxY < maxZ) {
-      y += stepY;
-      travelled = maxY;
-      maxY += deltaY;
-      normal = [0, -stepY, 0];
-    } else {
-      z += stepZ;
-      travelled = maxZ;
-      maxZ += deltaZ;
-      normal = [0, 0, -stepZ];
-    }
-  }
-  return null;
-}
+const EPS = 0.0015;
 
 export class Player {
   constructor(world) {
     this.world = world;
-    this.pos = { x: 0, y: 0, z: 0 };
+    this.maxHealth = 10;
+    this.pickLevel = 0;
+    this.boots = false;
+    this.reset(world);
+  }
+
+  reset(world) {
+    this.world = world || this.world;
+    this.feet = { x: this.world.spawnPoint.x, y: this.world.spawnPoint.y, z: this.world.spawnPoint.z };
     this.vel = { x: 0, y: 0, z: 0 };
-    this.yaw = 0;
-    this.pitch = 0;
-    this.roll = 0; // animated toward PI while gravity is up
-    this.gravityUp = false;
-    this.health = PLAYER.maxHealth;
-    this.onGround = false;
-    this.impact = 0;
-    this.broken = 0;
-    this.placed = 0;
-    this.mining = null; // {x, y, z, progress}
+    this.yaw = 0.28;
+    this.pitch = -0.06;
+    this.flipped = false;
+    this.grounded = true;
+    this.health = this.maxHealth;
+    this.hurtCooldown = 0;
+    this.bob = 0;
+    this.stepDistance = 0;
+    this.fallSpeed = 0;
+    this.justFlipped = 0;
+    this.dead = false;
   }
 
-  respawn(spawn) {
-    this.pos.x = spawn.x;
-    this.pos.y = spawn.y;
-    this.pos.z = spawn.z;
-    this.vel.x = this.vel.y = this.vel.z = 0;
-    this.health = PLAYER.maxHealth;
-    this.gravityUp = false;
-    this.roll = 0;
-    this.onGround = false;
-    this.impact = 0;
-    this.mining = null;
-    this.broken = 0;
-    this.placed = 0;
+  get gravity() {
+    return this.flipped ? -1 : 1;
   }
 
-  /** +1 while gravity pulls up into the sky, -1 while it pulls down into the hills. */
-  get gravitySign() {
-    return this.gravityUp ? 1 : -1;
-  }
-
-  eyeHeight() {
-    return this.gravityUp ? PLAYER.height - PLAYER.eye : PLAYER.eye;
-  }
-
-  eye() {
-    return [this.pos.x, this.pos.y + this.eyeHeight(), this.pos.z];
-  }
-
-  bodyBox() {
-    const r = PLAYER.radius;
+  get eye() {
     return {
-      minX: this.pos.x - r,
-      maxX: this.pos.x + r,
-      minY: this.pos.y,
-      maxY: this.pos.y + PLAYER.height,
-      minZ: this.pos.z - r,
-      maxZ: this.pos.z + r,
+      x: this.feet.x,
+      y: this.feet.y + this.gravity * EYE_HEIGHT,
+      z: this.feet.z,
     };
   }
 
-  update(dt, controls, world) {
-    const speed = controls.sprint ? PLAYER.sprint : PLAYER.walk;
-    const forwardX = Math.sin(this.yaw);
-    const forwardZ = -Math.cos(this.yaw);
-    const rightX = Math.cos(this.yaw);
-    const rightZ = Math.sin(this.yaw);
-    let wishX = forwardX * controls.forward + rightX * controls.strafe;
-    let wishZ = forwardZ * controls.forward + rightZ * controls.strafe;
-    const length = Math.hypot(wishX, wishZ);
-    if (length > 0.001) {
-      wishX = (wishX / length) * speed;
-      wishZ = (wishZ / length) * speed;
-    } else {
-      wishX = 0;
-      wishZ = 0;
-    }
-    const blend = 1 - Math.exp(-14 * dt);
-    this.vel.x += (wishX - this.vel.x) * blend;
-    this.vel.z += (wishZ - this.vel.z) * blend;
-
-    const gravity = PLAYER.gravity * this.gravitySign;
-    this.vel.y += gravity * dt;
-    const terminal = PLAYER.gravityUp ? PLAYER.terminal : -PLAYER.terminal;
-    this.vel.y = this.gravityUp ? Math.min(this.vel.y, terminal) : Math.max(this.vel.y, terminal);
-
-    if (controls.jump && this.onGround) {
-      this.vel.y = -this.gravitySign * PLAYER.jump * (controls.boots ? 1.2 : 1);
-      this.onGround = false;
-    }
-
-    const preY = this.vel.y;
-    const dx = this.vel.x * dt;
-    const dy = this.vel.y * dt;
-    const dz = this.vel.z * dt;
-    const steps = Math.max(1, Math.ceil(Math.max(Math.abs(dx), Math.abs(dy), Math.abs(dz)) / 0.3));
-    this.onGround = false;
-    let landed = false;
-    for (let i = 0; i < steps; i++) {
-      if (this.moveAxis('y', dy / steps, world)) {
-        if (preY * this.gravitySign > 0) landed = true;
-      }
-      this.moveAxis('x', dx / steps, world);
-      this.moveAxis('z', dz / steps, world);
-    }
-    if (landed) {
-      this.onGround = true;
-      this.impact = Math.abs(preY);
-    } else {
-      this.impact = 0;
-    }
-    // The eye's roll eases over so the flip is felt, not just stated.
-    const target = this.gravityUp ? Math.PI : 0;
-    this.roll += (target - this.roll) * Math.min(1, dt * 6);
+  get forward() {
+    const cp = Math.cos(this.pitch);
+    return {
+      x: -Math.sin(this.yaw) * cp,
+      y: Math.sin(this.pitch),
+      z: -Math.cos(this.yaw) * cp,
+    };
   }
 
-  moveAxis(axis, delta, world) {
-    if (delta === 0) return false;
-    this.pos[axis] += delta;
-    const r = PLAYER.radius;
-    const h = PLAYER.height;
-    const minX = Math.floor(this.pos.x - r + 0.0001);
-    const maxX = Math.floor(this.pos.x + r - 0.0001);
-    const minY = Math.floor(this.pos.y + 0.0001);
-    const maxY = Math.floor(this.pos.y + h - 0.0001);
-    const minZ = Math.floor(this.pos.z - r + 0.0001);
-    const maxZ = Math.floor(this.pos.z + r - 0.0001);
-    let blocked = false;
-    let boundary = 0;
-    for (let x = minX; x <= maxX; x++) {
-      for (let y = minY; y <= maxY; y++) {
-        for (let z = minZ; z <= maxZ; z++) {
-          if (!world.isSolid(x, y, z)) continue;
-          blocked = true;
-          let plane;
-          if (axis === 'y') plane = delta > 0 ? y - h : y + 1;
-          else if (axis === 'x') plane = delta > 0 ? x - r : x + 1 + r;
-          else plane = delta > 0 ? z - r : z + 1 + r;
-          if (!boundary) boundary = plane;
-          else boundary = delta > 0 ? Math.min(boundary, plane) : Math.max(boundary, plane);
+  getFlatBasis() {
+    return {
+      fx: -Math.sin(this.yaw),
+      fz: -Math.cos(this.yaw),
+      rx: Math.cos(this.yaw),
+      rz: -Math.sin(this.yaw),
+    };
+  }
+
+  boxCollides() {
+    const w = this.world;
+    const r = PLAYER_RADIUS;
+    const g = this.gravity;
+    const minY = g > 0 ? this.feet.y : this.feet.y - PLAYER_HEIGHT;
+    const maxY = g > 0 ? this.feet.y + PLAYER_HEIGHT : this.feet.y;
+    const x0 = Math.floor(this.feet.x - r);
+    const x1 = Math.floor(this.feet.x + r);
+    const y0 = Math.floor(minY + EPS);
+    const y1 = Math.floor(maxY - EPS);
+    const z0 = Math.floor(this.feet.z - r);
+    const z1 = Math.floor(this.feet.z + r);
+    for (let y = y0; y <= y1; y++) {
+      for (let z = z0; z <= z1; z++) {
+        for (let x = x0; x <= x1; x++) {
+          if (w.isSolid(x, y, z)) return true;
         }
       }
     }
-    if (blocked) {
-      this.pos[axis] = boundary;
-      this.vel[axis] = 0;
-    }
-    return blocked;
+    return false;
   }
 
-  /** True when the body is inside a solid block, used to nudge a player free. */
-  isStuck(world) {
-    const box = this.bodyBox();
-    for (let x = Math.floor(box.minX); x <= Math.floor(box.maxX); x++)
-      for (let y = Math.floor(box.minY); y <= Math.floor(box.maxY); y++)
-        for (let z = Math.floor(box.minZ); z <= Math.floor(box.maxZ); z++)
-          if (world.isSolid(x, y, z)) return true;
-    return false;
+  update(dt, input) {
+    const g = this.gravity;
+    const look = input.consumeLook();
+    const invert = this.flipped ? -1 : 1;
+    const sens = 0.0024;
+    this.yaw -= look.dx * sens * invert;
+    this.pitch -= look.dy * sens * invert;
+    this.pitch = Math.max(-1.45, Math.min(1.45, this.pitch));
+
+    const basis = this.getFlatBasis();
+    const fwd = (input.down('KeyW') ? 1 : 0) - (input.down('KeyS') ? 1 : 0);
+    const side = (input.down('KeyD') ? 1 : 0) - (input.down('KeyA') ? 1 : 0);
+    let wx = basis.fx * fwd + basis.rx * side;
+    let wz = basis.fz * fwd + basis.rz * side;
+    const len = Math.hypot(wx, wz);
+    if (len > 0) {
+      wx /= len;
+      wz /= len;
+    }
+    const speed = WALK_SPEED * (this.boots ? 1.08 : 1);
+    const accel = this.grounded ? 18 : 8;
+    this.vel.x += (wx * speed - this.vel.x) * Math.min(1, accel * dt);
+    this.vel.z += (wz * speed - this.vel.z) * Math.min(1, accel * dt);
+
+    if (input.down('Space') && this.grounded) {
+      this.vel.y = -g * JUMP_SPEED * (this.boots ? 1.22 : 1);
+      this.grounded = false;
+    }
+
+    this.vel.y -= g * GRAVITY * dt;
+    this.vel.y = Math.max(-TERMINAL_SPEED, Math.min(TERMINAL_SPEED, this.vel.y));
+
+    // Horizontal movement, resolved one axis at a time against the voxel grid.
+    this.feet.x += this.vel.x * dt;
+    if (this.boxCollides()) {
+      this.feet.x = this.resolveAxis('x', this.vel.x);
+      this.vel.x = 0;
+    }
+    this.feet.z += this.vel.z * dt;
+    if (this.boxCollides()) {
+      this.feet.z = this.resolveAxis('z', this.vel.z);
+      this.vel.z = 0;
+    }
+
+    // Vertical movement: the feet plane is the surface the body stands or hangs from.
+    this.feet.y += this.vel.y * dt;
+    this.grounded = false;
+    if (this.boxCollides()) {
+      this.resolveVertical();
+    }
+    this.checkGrounded();
+
+    if (this.grounded) {
+      const speedAbs = Math.hypot(this.vel.x, this.vel.z);
+      this.stepDistance += speedAbs * dt;
+      this.bob = Math.sin(this.stepDistance * 2.3) * 0.035;
+    } else {
+      this.bob *= 0.9;
+    }
+
+    // Fall damage on landing, unless the Sky Boots are on.
+    if (this.grounded) {
+      if (this.fallSpeed > 18 && !this.boots) {
+        this.damage(Math.min(6, Math.round((this.fallSpeed - 18) * 0.45)));
+      }
+      this.fallSpeed = 0;
+    } else {
+      this.fallSpeed = Math.max(this.fallSpeed, g > 0 ? -this.vel.y : this.vel.y);
+    }
+
+    // Never let a flip carry the player beyond the top of the world.
+    if (this.flipped && this.feet.y > 60.5) {
+      this.feet.y = 60.5;
+      this.vel.y = 0;
+      this.grounded = true;
+    }
+    if (this.feet.y < 0.2) {
+      this.feet.y = 0.2;
+      this.vel.y = 0;
+      this.grounded = true;
+    }
+
+    this.justFlipped = Math.max(0, this.justFlipped - dt);
+    this.hurtCooldown = Math.max(0, this.hurtCooldown - dt);
+  }
+
+  resolveAxis(axis, velocity) {
+    const w = this.world;
+    const r = PLAYER_RADIUS;
+    const g = this.gravity;
+    const minY = g > 0 ? this.feet.y : this.feet.y - PLAYER_HEIGHT;
+    const maxY = g > 0 ? this.feet.y + PLAYER_HEIGHT : this.feet.y;
+    const y0 = Math.floor(minY + EPS);
+    const y1 = Math.floor(maxY - EPS);
+    let snap = velocity > 0 ? Infinity : -Infinity;
+    if (axis === 'x') {
+      const z0 = Math.floor(this.feet.z - r);
+      const z1 = Math.floor(this.feet.z + r);
+      for (let z = z0; z <= z1; z++) {
+        for (let y = y0; y <= y1; y++) {
+          const bx = Math.floor(this.feet.x + (velocity > 0 ? r : -r));
+          if (w.isSolid(bx, y, z)) {
+            snap = velocity > 0 ? Math.min(snap, bx) : Math.max(snap, bx + 1);
+          }
+        }
+      }
+      if (!Number.isFinite(snap)) return this.feet.x;
+      return velocity > 0 ? snap - r - EPS : snap + r + EPS;
+    }
+    const x0 = Math.floor(this.feet.x - r);
+    const x1 = Math.floor(this.feet.x + r);
+    for (let x = x0; x <= x1; x++) {
+      for (let y = y0; y <= y1; y++) {
+        const bz = Math.floor(this.feet.z + (velocity > 0 ? r : -r));
+        if (w.isSolid(x, y, bz)) {
+          snap = velocity > 0 ? Math.min(snap, bz) : Math.max(snap, bz + 1);
+        }
+      }
+    }
+    if (!Number.isFinite(snap)) return this.feet.z;
+    return velocity > 0 ? snap - r - EPS : snap + r + EPS;
+  }
+
+  resolveVertical() {
+    const w = this.world;
+    const r = PLAYER_RADIUS;
+    const g = this.gravity;
+    const x0 = Math.floor(this.feet.x - r);
+    const x1 = Math.floor(this.feet.x + r);
+    const z0 = Math.floor(this.feet.z - r);
+    const z1 = Math.floor(this.feet.z + r);
+    let snap = this.vel.y > 0 ? Infinity : -Infinity;
+    const minY = g > 0 ? this.feet.y : this.feet.y - PLAYER_HEIGHT;
+    const maxY = g > 0 ? this.feet.y + PLAYER_HEIGHT : this.feet.y;
+    for (let y = Math.floor(minY - 1); y <= Math.floor(maxY + 1); y++) {
+      for (let z = z0; z <= z1; z++) {
+        for (let x = x0; x <= x1; x++) {
+          if (!w.isSolid(x, y, z)) continue;
+          if (this.vel.y > 0) snap = Math.min(snap, y);
+          else snap = Math.max(snap, y + 1);
+        }
+      }
+    }
+    if (!Number.isFinite(snap)) return;
+    if (this.vel.y > 0) {
+      this.feet.y = g > 0 ? snap - PLAYER_HEIGHT - EPS : snap - EPS;
+    } else {
+      this.feet.y = g > 0 ? snap + EPS : snap + PLAYER_HEIGHT + EPS;
+    }
+    this.vel.y = 0;
+  }
+
+  checkGrounded() {
+    const w = this.world;
+    const r = PLAYER_RADIUS * 0.85;
+    const g = this.gravity;
+    const probeY = g > 0 ? this.feet.y - 0.08 : this.feet.y + 0.08;
+    const x0 = Math.floor(this.feet.x - r);
+    const x1 = Math.floor(this.feet.x + r);
+    const z0 = Math.floor(this.feet.z - r);
+    const z1 = Math.floor(this.feet.z + r);
+    const y = Math.floor(probeY);
+    for (let z = z0; z <= z1; z++) {
+      for (let x = x0; x <= x1; x++) {
+        if (w.isSolid(x, y, z)) {
+          this.grounded = true;
+          return;
+        }
+      }
+    }
+  }
+
+  damage(amount) {
+    if (amount <= 0 || this.dead) return false;
+    this.health = Math.max(0, this.health - amount);
+    this.hurtCooldown = 0.6;
+    if (this.health <= 0) this.dead = true;
+    return true;
+  }
+
+  heal(amount) {
+    this.health = Math.min(this.maxHealth, this.health + amount);
+  }
+
+  flip() {
+    // The body hangs from the feet plane on whichever side gravity pulls. Moving the feet
+    // plane by the body height keeps the body in the same volume as the orientation swaps,
+    // so a flip never pushes it inside the ground or the ceiling.
+    if (this.flipped) {
+      this.flipped = false;
+      this.feet.y -= PLAYER_HEIGHT;
+    } else {
+      this.flipped = true;
+      this.feet.y += PLAYER_HEIGHT;
+    }
+    this.vel.y = 0;
+    this.grounded = false;
+    this.justFlipped = 1.1;
+    // A little shove in the new gravity direction makes the transition read clearly.
+    this.vel.y = this.flipped ? 2.2 : -2.2;
   }
 }

@@ -1,120 +1,78 @@
-// Flipstone Isles: one world, two gravities.
-//
-// Every number a designer would want to reach for lives here: world size, the player's
-// body and reach, how long each block takes to break, and the palette that gives the
-// isles their own look (mint turf, clay loam, coral stone, amber flipstone) rather than
-// borrowing anyone else's blocks.
+// Flipstone Isles: every tuning number and block definition in one place.
+// The world is a 64 x 64 x 64 voxel volume; y 0..2 is the amber Flipstone bed.
 
-export const CHUNK = 16;
-export const WORLD_X = 96;
-export const WORLD_Y = 128;
-export const WORLD_Z = 96;
+export const WORLD_SIZE = 64;
+export const WORLD_HEIGHT = 64;
 
-export const RENDER_DISTANCE = 56;
-export const FOG_NEAR = 46;
-export const FOG_FAR = 108;
-
-export const PLAYER = {
-  radius: 0.3,
-  height: 1.72,
-  eye: 1.56,
-  walk: 5.0,
-  sprint: 7.6,
-  jump: 8.2,
-  gravity: 26,
-  terminal: 34,
-  reach: 5.2,
-  fallSafe: 11,
-  fallDamage: 7,
-  maxHealth: 100,
+// Texture atlas tiles (see textures.js). The atlas is 4 x 4 tiles of 16 px.
+export const TILE = {
+  GRASS_TOP: 0,
+  GRASS_SIDE: 1,
+  DIRT: 2,
+  STONE: 3,
+  FLIP: 4,
+  LOG_TOP: 5,
+  LOG_SIDE: 6,
+  LEAVES: 7,
+  ASH: 8,
+  LANTERN: 9,
+  ISLE: 10,
+  MOSS: 11,
+  DARK: 12,
 };
 
-/** The block ids. Air is 0 and every layer of the world is built from these alone. */
-export const BLOCK = {
-  AIR: 0,
-  TURF: 1,
-  LOAM: 2,
-  CORAL: 3,
-  DEEP: 4,
-  FLIP: 5,
-  ASH: 6,
-  LACE: 7,
-  LAMP: 8,
-  EMBER: 9,
-};
+export const AIR = 0;
+export const GRASS = 1;
+export const DIRT = 2;
+export const STONE = 3;
+export const FLIPSTONE = 4;
+export const LOG = 5;
+export const LEAVES = 6;
+export const ASH = 7;
+export const LANTERN = 8;
+export const ISLE = 9;
 
-// [top, side, bottom] in linear-ish rgb, 0..1. Each block has its own hue so a wall of
-// them reads as strata rather than noise.
-const PALETTE = {
-  [BLOCK.TURF]: { top: [0.42, 0.80, 0.58], side: [0.33, 0.64, 0.49], bottom: [0.24, 0.48, 0.40] },
-  [BLOCK.LOAM]: { top: [0.72, 0.57, 0.42], side: [0.62, 0.47, 0.35], bottom: [0.50, 0.37, 0.29] },
-  [BLOCK.CORAL]: { top: [0.86, 0.50, 0.45], side: [0.74, 0.40, 0.38], bottom: [0.60, 0.32, 0.33] },
-  [BLOCK.DEEP]: { top: [0.35, 0.40, 0.52], side: [0.28, 0.32, 0.44], bottom: [0.22, 0.25, 0.36] },
-  [BLOCK.FLIP]: { top: [1.00, 0.78, 0.36], side: [0.95, 0.63, 0.24], bottom: [0.85, 0.50, 0.18] },
-  [BLOCK.ASH]: { top: [0.28, 0.24, 0.32], side: [0.22, 0.19, 0.26], bottom: [0.18, 0.15, 0.22] },
-  [BLOCK.LACE]: { top: [0.62, 0.88, 0.92], side: [0.52, 0.78, 0.86], bottom: [0.44, 0.68, 0.78] },
-  [BLOCK.LAMP]: { top: [1.00, 0.88, 0.58], side: [1.00, 0.74, 0.38], bottom: [0.95, 0.62, 0.30] },
-  [BLOCK.EMBER]: { top: [0.52, 0.42, 0.52], side: [0.44, 0.35, 0.45], bottom: [0.36, 0.28, 0.38] },
-};
+// tiles: [top, side, bottom]; hardness is seconds to break with the starter pick;
+// value is the credits a block pays when mined.
+export const BLOCKS = [
+  { id: AIR, name: 'air', solid: false, tiles: [0, 0, 0], hardness: 0, value: 0 },
+  { id: GRASS, name: 'grass', solid: true, tiles: [TILE.GRASS_TOP, TILE.GRASS_SIDE, TILE.DIRT], hardness: 0.42, value: 1 },
+  { id: DIRT, name: 'dirt', solid: true, tiles: [TILE.DIRT, TILE.DIRT, TILE.DIRT], hardness: 0.34, value: 1 },
+  { id: STONE, name: 'stone', solid: true, tiles: [TILE.STONE, TILE.STONE, TILE.STONE], hardness: 0.72, value: 2 },
+  { id: FLIPSTONE, name: 'flipstone', solid: true, tiles: [TILE.FLIP, TILE.FLIP, TILE.FLIP], hardness: 0.6, value: 6, flip: true },
+  { id: LOG, name: 'log', solid: true, tiles: [TILE.LOG_TOP, TILE.LOG_SIDE, TILE.LOG_TOP], hardness: 0.48, value: 2 },
+  { id: LEAVES, name: 'leaves', solid: true, tiles: [TILE.LEAVES, TILE.LEAVES, TILE.LEAVES], hardness: 0.2, value: 1 },
+  { id: ASH, name: 'ash', solid: true, tiles: [TILE.ASH, TILE.ASH, TILE.ASH], hardness: 0.3, value: 1 },
+  { id: LANTERN, name: 'lantern', solid: true, tiles: [TILE.LANTERN, TILE.LANTERN, TILE.LANTERN], hardness: 0.25, value: 0, light: true },
+  { id: ISLE, name: 'sky isle', solid: true, tiles: [TILE.MOSS, TILE.ISLE, TILE.DARK], hardness: 0.9, value: 2 },
+];
 
-/** Display names, used by the HUD and by the judge's outline of the source. */
-export const BLOCK_NAMES = {
-  [BLOCK.TURF]: 'Turf',
-  [BLOCK.LOAM]: 'Loam',
-  [BLOCK.CORAL]: 'Coralstone',
-  [BLOCK.DEEP]: 'Deepstone',
-  [BLOCK.FLIP]: 'Flipstone',
-  [BLOCK.ASH]: 'Ash',
-  [BLOCK.LACE]: 'Skylace',
-  [BLOCK.LAMP]: 'Lantern',
-  [BLOCK.EMBER]: 'Emberstone',
-};
-
-export const BLOCKS = [];
-for (const id of Object.keys(PALETTE)) {
-  BLOCKS[Number(id)] = {
-    id: Number(id),
-    name: BLOCK_NAMES[Number(id)],
-    colors: PALETTE[Number(id)],
-    solid: true,
-    // Seconds to break with the plain pick, before upgrades.
-    hardness: {
-      [BLOCK.TURF]: 0.30,
-      [BLOCK.LOAM]: 0.36,
-      [BLOCK.CORAL]: 0.55,
-      [BLOCK.DEEP]: 0.80,
-      [BLOCK.FLIP]: 0.45,
-      [BLOCK.ASH]: 0.20,
-      [BLOCK.LACE]: 0.70,
-      [BLOCK.LAMP]: 0.30,
-      [BLOCK.EMBER]: 1.10,
-    }[Number(id)],
-    // Emissive blocks are drawn at full brightness and hold the Gloom back.
-    glow: Number(id) === BLOCK.FLIP || Number(id) === BLOCK.LAMP,
-    light: Number(id) === BLOCK.LAMP ? 9 : Number(id) === BLOCK.FLIP ? 2.5 : 0,
-  };
+export function blockDef(id) {
+  return BLOCKS[id] || BLOCKS[0];
 }
 
-export const HOTBAR = [BLOCK.LOAM, BLOCK.CORAL, BLOCK.LACE, BLOCK.LAMP];
+// Face order: +X, -X, +Y (top), -Y (bottom), +Z, -Z.
+// Directional shading is baked into each vertex: top is brightest, bottom darkest.
+export const FACE_SHADE = [0.62, 0.72, 1.0, 0.34, 0.86, 0.52];
 
-/** The six Sky Shards: three below the Flipstone, three under the hanging isles. */
-export const SHARD_GOAL = 6;
+// Player and world feel.
+export const GRAVITY = 26;
+export const TERMINAL_SPEED = 38;
+export const WALK_SPEED = 5.4;
+export const JUMP_SPEED = 8.2;
+export const PLAYER_HEIGHT = 1.7;
+export const PLAYER_RADIUS = 0.3;
+export const EYE_HEIGHT = 1.52;
+export const REACH = 6.5;
 
-/** Sky colours by time of day, from deep night to noon. */
-export const SKY = {
-  dayZenith: [0.10, 0.40, 0.54],
-  dayHorizon: [0.50, 0.80, 0.77],
-  nightZenith: [0.02, 0.03, 0.08],
-  nightHorizon: [0.07, 0.09, 0.17],
-  gloom: [0.05, 0.02, 0.07],
+export const DAY_LENGTH = 150; // seconds for a full day/night cycle
+export const NIGHT_START = 0.58; // fraction of the cycle when the Gloom rises
+export const NIGHT_END = 0.97;
+
+export const HOTBAR = [GRASS, DIRT, STONE, LANTERN];
+
+export const MARKET = {
+  pick: { name: 'Amber Pick', cost: 2, blurb: 'Mines 2.2x faster, cracks stone sooner.' },
+  boots: { name: 'Sky Boots', cost: 2, blurb: 'Higher jump, no fall damage.' },
+  lanterns: { name: 'Lantern Bundle', cost: 1, blurb: 'Three lanterns to place. Holds the Gloom back.' },
 };
-
-export const DAY_LENGTH = 150; // seconds for one full cycle
-export const GLOOM_START = 0.66; // time-of-day where night begins
-export const GLOOM_END = 0.94;
-
-export const UPGRADES = [
-  { id: 'pick', name: 'Ember Pick', cost: 4, text: 'Blocks break 60% faster.' },
-  { id: 'boots', name: 'Sky Boots', cost: 5, text: 'No fall damage, and jumps reach higher.' },
-  { id: 'lanterns', name: 'Lantern Satchel', cost: 6, text: '+4 Lanterns; their light holds the Gloom.' },
-];
